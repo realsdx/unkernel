@@ -599,6 +599,42 @@ const fpsr_off = fpcr_off + 4;
 // are already checked to be normal numbers or exact zeros).
 const fpcr_fast_mask: i32 = @bitCast(@as(u32, 3 << c.FPCR_RMODE_SHIFT));
 
+// Standalone loops have the dispatcher's locals to themselves until exit.
+// A decoded scalar op can set IXC, never clear it or change FPCR. Refresh
+// the predicate after taking the cold path to catch that first inexact op.
+pub const loop_fp = cm.l_region;
+
+fn checkLoopFp(e: *Emit) void {
+    const ixc: u64 = @as(u64, c.FPSR_IXC) << 32;
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load, 2, fpcr_off);
+    e.k64(@as(u32, @bitCast(fpcr_fast_mask)) | c.FPCR_FZ | ixc);
+    e.op(W.i64_and);
+    e.k64(ixc);
+    e.op(W.i64_eq);
+    e.op(W.i64_ext_u);
+    e.set(loop_fp);
+}
+
+pub fn loopArithmetic(f: Fast) bool {
+    return f.kind == .farith or f.kind == .fsqrt or (f.kind == .fmadd and jc.fma_ok);
+}
+
+pub fn loopPreheader(e: *Emit, o: []const ops.Op) void {
+    if (e.rg != null or !e.simd or !e.table) return;
+    var found = false;
+    for (o) |op| {
+        if (op.h != .generic) continue;
+        // No unknown calls (including writes to FPCR or FPSR).
+        const f = decode(op.aux()) orelse return;
+        if (loopArithmetic(f)) found = true;
+    }
+    if (!found) return;
+    checkLoopFp(e);
+    e.x.fp_loop = true;
+}
+
 const Fo = struct {
     const f32_abs = 0x8b;
     const f32_trunc = 0x8f;
@@ -1074,6 +1110,11 @@ fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
 /// register has no local of its own, t7 "fast path taken" (FMADD); FMADD
 /// also uses l_u + 0..7.
 fn fpFast(e: *Emit, f: Fast, at: At) void {
+    if (e.x.fp_loop and loopArithmetic(f)) return loopArith(e, f, at);
+    fpGeneral(e, f, at);
+}
+
+fn fpGeneral(e: *Emit, f: Fast, at: At) void {
     if (f.kind == .cvtz or f.kind == .cvta or f.kind == .cvtr) return fpToInt(e, f, at);
     if (f.kind == .fmadd and e.simd and jc.fma_ok) return fmaFused(e, f, at);
     const dbl = f.h == 1;
@@ -1432,6 +1473,49 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
         },
         else => unreachable,
     }
+    e.close();
+}
+
+fn loopArith(e: *Emit, f: Fast, at: At) void {
+    const dbl = f.h == 1;
+    if (f.kind == .fmadd) {
+        fusedResult(e, f);
+    } else {
+        cm.getV(e, f.n);
+        if (f.kind == .fsqrt) {
+            e.vop(if (dbl) cm.S.f64x2_sqrt else cm.S.f32x4_sqrt);
+        } else {
+            cm.getV(e, f.m);
+            e.vop(switch (f.op) {
+                0 => if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul,
+                1 => if (dbl) cm.S.f64x2_div else cm.S.f32x4_div,
+                2 => if (dbl) cm.S.f64x2_add else cm.S.f32x4_add,
+                else => if (dbl) cm.S.f64x2_sub else cm.S.f32x4_sub,
+            });
+            if (f.neg) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
+        }
+    }
+    // As inRange, but only the high word of the result is needed.
+    e.tee(cm.l_q);
+    e.vlane(cm.S.i32x4_extract_lane, f.h);
+    e.k32(1);
+    e.op(W.i32_shl);
+    e.k32(if (dbl) 2 << 21 else 2 << 24);
+    e.op(W.i32_sub);
+    e.k32(if (dbl) -4 << 21 else -4 << 24);
+    e.op(W.i32_lt_u);
+    e.get(loop_fp);
+    e.op(W.i32_wrap);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    e.get(cm.l_q);
+    e.vop(cm.S.v128_const);
+    e.ops(if (dbl) &([_]u8{0xff} ** 8 ++ [_]u8{0} ** 8) else &([_]u8{0xff} ** 4 ++ [_]u8{0} ** 12));
+    e.vop(cm.S.v128_and);
+    cm.setV(e, f.d);
+    e.op(W.@"else");
+    fpGeneral(e, f, at);
+    checkLoopFp(e);
     e.close();
 }
 

@@ -117,6 +117,7 @@ pub const EmitExt = struct {
     stale: bool = false,
     member: []const Op = &.{},
     scalar_end: usize = 0,
+    fp_loop: bool = false,
     alu: alu.Ext = .{},
     alu_rg: alu.RgExt = .{},
     bits: bits.Ext = .{},
@@ -331,6 +332,7 @@ pub fn syncToMember(e: *Emit, t: usize) void {
 pub fn loopPreheader(e: *Emit, b: *const Block, o: []const Op) void {
     mem.loopPreheader(e, b, o);
     alu.loopPreheader(e, o);
+    gen.loopPreheader(e, o);
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {

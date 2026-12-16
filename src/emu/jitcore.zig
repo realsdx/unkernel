@@ -883,6 +883,7 @@ pub const W = struct {
     pub const i64_const = 0x42;
     pub const i32_eqz = 0x45;
     pub const i32_eq = 0x46;
+    pub const i32_lt_u = 0x49;
     pub const i64_eqz = 0x50;
     pub const i64_eq = 0x51;
     pub const i64_ne = 0x52;

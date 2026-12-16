@@ -24,7 +24,7 @@ const W = jc.W;
 //
 //   0..3     the parameters: x, cpu, irqp, jl (jitcore.zig)
 //   4..7     core: next pc, result code, a data address, its TLB entry
-//   8..11    core: region state (jitcore.zig, n_region_locals)
+//   8..11    core: region state (8 also holds the standalone loop FP guard)
 //   12       NZCV (bits 31..28, as regs.nzcv); alu.zig decides what it holds
 //            between exits (lazy flags), the epilogue stores it
 //   13..20   l_t + 0..7: scratch of one op's code (any family; never live

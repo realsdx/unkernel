@@ -77,7 +77,8 @@ but SVC, UDF and unallocated space) are handed back without a call.
 ## Register file and locals (`common.zig`)
 
 i64 locals: 0..3 the parameters (x, cpu, irqp, jl), 4..7 the core's (next
-pc, result code, data address, TLB entry), 8..11 region state, 12 NZCV,
+pc, result code, data address, TLB entry), 8..11 region state (8 also the
+standalone loop FP guard), 12 NZCV,
 13..20 `l_t` (scratch of one op, any family), 21..24 `l_alu`, 25..28
 `l_hoist` (hoisted addresses or cursors and limits), 29..30 `l_br`
 (invariant table pages in dense BR regions), 31..36
@@ -379,8 +380,9 @@ ends of the range is no NaN, infinity or tiny value, and with FZ = 0 a
 denormal operand raises nothing, so IXC is the only flag that can arise
 and wasm's result is Arm's. The hot path is one test and branch: such a
 result with FPSR.IXC already set (FPCR and FPSR in one load) is written,
-and FPSR is not. Behind it, ±0.0 results take the fast path when exact (a
-zero sum always; FMUL, FDIV and FSQRT only from a zero first operand,
+and FPSR is not. Standalone loops can reuse the FPCR/IXC test with FZ
+clear; a cold path refreshes it. Behind it, ±0.0 results take the fast
+path when exact (a zero sum always; FMUL, FDIV and FSQRT only from a zero first operand,
 either for FMUL), and with FPSR.IXC clear IXC is computed exactly: TwoSum
 for FADD/FSUB, the exact product in double for single FMUL/FDIV/FSQRT,
 significant bits for SCVTF/UCVTF, the round trip for FCVT to single;
