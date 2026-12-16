@@ -317,7 +317,8 @@ host cursor and the first unsafe start. Small forward strides (constant
 or invariant register) need a TLB check on entry and at page boundaries.
 `batchStreams` can share the page, trip and budget guards across four or
 eight passes, still polling at every back edge. Side exits and poll stops
-charge the completed passes.
+charge the completed passes; an exceptional scalar result resumes at its
+ordinary FP op, not at the start of the pass.
 
 ## Generic ops in compiled code (emit.zig, `generic`)
 

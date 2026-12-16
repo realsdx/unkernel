@@ -1476,7 +1476,20 @@ fn fpGeneral(e: *Emit, f: Fast, at: At) void {
     e.close();
 }
 
+/// A strip starts only after a full ordinary pass. If scalar ops and
+/// loads no wider than this one define every input, their upper lanes
+/// are already +0. Only omit the mask on ops mapping (+0, +0, ...) to +0.
+fn cleanBatch(e: *Emit, f: Fast) bool {
+    if (e.x.mem.batch_charge == null or e.x.mem.lane_width > 2 + f.h) return false;
+    if (f.neg or f.op == 1 or (f.kind == .fmadd and f.op != 0)) return false;
+    return usage(f).vread & ~e.use.?.vwrite == 0;
+}
+
 fn loopArith(e: *Emit, f: Fast, at: At) void {
+    if (e.x.mem.batch_charge == null and at.k < e.x.mem.fp_resume.len and e.x.mem.fp_resume[at.k] != 0) {
+        std.debug.assert(e.nest == e.x.mem.fp_resume[at.k]);
+        e.close(); // the FP op's slow path, shared by all passes
+    }
     const dbl = f.h == 1;
     if (f.kind == .fmadd) {
         fusedResult(e, f);
@@ -1504,18 +1517,26 @@ fn loopArith(e: *Emit, f: Fast, at: At) void {
     e.op(W.i32_sub);
     e.k32(if (dbl) -4 << 21 else -4 << 24);
     e.op(W.i32_lt_u);
-    e.get(loop_fp);
-    e.op(W.i32_wrap);
-    e.op(W.i32_and);
+    if (e.x.mem.batch_charge == null) {
+        e.get(loop_fp);
+        e.op(W.i32_wrap);
+        e.op(W.i32_and);
+    }
     e.open(W.@"if", W.void_t);
     e.get(cm.l_q);
-    e.vop(cm.S.v128_const);
-    e.ops(if (dbl) &([_]u8{0xff} ** 8 ++ [_]u8{0} ** 8) else &([_]u8{0xff} ** 4 ++ [_]u8{0} ** 12));
-    e.vop(cm.S.v128_and);
+    if (!cleanBatch(e, f)) {
+        e.vop(cm.S.v128_const);
+        e.ops(if (dbl) &([_]u8{0xff} ** 8 ++ [_]u8{0} ** 8) else &([_]u8{0xff} ** 4 ++ [_]u8{0} ** 12));
+        e.vop(cm.S.v128_and);
+    }
     cm.setV(e, f.d);
     e.op(W.@"else");
-    fpGeneral(e, f, at);
-    checkLoopFp(e);
+    if (e.x.mem.batch_charge != null) {
+        jit.mem.resumeFp(e, at.k);
+    } else {
+        fpGeneral(e, f, at);
+        checkLoopFp(e);
+    }
     e.close();
 }
 

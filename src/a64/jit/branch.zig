@@ -1040,6 +1040,72 @@ test "a64 jit branch: a batched loop keeps its home and refunds a side exit on a
     }
 }
 
+test "a64 jit branch: exceptional FP in a strip resumes after both post-index loads" {
+    var p = try Pair.init();
+    defer p.deinit();
+    const one: u64 = @bitCast(@as(f64, 1.0));
+    for ([_]u32{ 0x1f42_0020, 0x1e62_1820 }) |arith| { // fmadd d0, d1, d2, d0; fdiv d0, d1, d2
+        p.load(&.{
+            0xfc40_8421, // ldr d1, [x1], #8
+            0xf100_0463, // subs x3, x3, #1
+            0xfc40_8442, // ldr d2, [x2], #8
+            arith,
+            encBcond(1, 0x10010, 0x10000),
+        }, &.{});
+        var regs: Regs = .{ .pc = 0x10000, .fpsr = @import("../common.zig").FPSR_IXC };
+        regs.v[0] = (@as(u128, 0x7ff0_0000_0000_0001) << 64) | one;
+        regs.x[1] = 0x40000;
+        regs.x[2] = 0x40100;
+        regs.x[3] = 21;
+        for (&p.m) |*m| {
+            try m.cpu.probe(0x40000, .read);
+            for (0..21) |i| {
+                std.mem.writeInt(u64, m.at(0x40000 + i * 8)[0..8], one, .little);
+                const v: u64 = if (i == 5) 0x7ff0_0000_0000_0001 else one;
+                std.mem.writeInt(u64, m.at(0x40100 + i * 8)[0..8], v, .little);
+            }
+        }
+        for ([_]u64{ 30, 49, 50, 51, 99, 105, 128 }) |budget| _ = try p.go(regs, budget);
+    }
+}
+
+test "a64 jit branch: two FP resume points before a post-index store and precise page fault" {
+    var p = try Pair.init();
+    defer p.deinit();
+    p.load(&.{
+        0xfd40_0021, // ldr d1, [x1]
+        0xfc40_8442, // ldr d2, [x2], #8
+        0xf100_0463, // subs x3, x3, #1
+        0x1e64_0842, // fmul d2, d2, d4
+        0x1e62_2821, // fadd d1, d1, d2
+        0xfc00_8421, // str d1, [x1], #8
+        encBcond(1, 0x10018, 0x10000),
+    }, &.{});
+    const one: u64 = @bitCast(@as(f64, 1.0));
+    var regs: Regs = .{ .pc = 0x10000, .fpsr = @import("../common.zig").FPSR_IXC };
+    regs.v[4] = (@as(u128, 0x7ff0_0000_0000_0001) << 64) | one;
+    regs.x[2] = 0x40000;
+    regs.x[3] = 32;
+    for (&p.m) |*m| {
+        m.map(0x41000, m.frame(), R);
+        try m.cpu.probe(0x40000, .read);
+        try m.cpu.probe(0x40000, .write);
+        try m.cpu.probe(0x41000, .read);
+    }
+    for ([_]u64{ 0x40f80, 0x40f7c }) |base| {
+        regs.x[1] = base;
+        for (&p.m) |*m| {
+            for (0..16) |i| {
+                // Zero product on pass 4, exact cancellation on pass 8.
+                std.mem.writeInt(u64, m.at(0x40000 + i * 8)[0..8], if (i == 3) 0 else one, .little);
+                std.mem.writeInt(u64, m.at(base + i * 8)[0..8], if (i == 7) one | (1 << 63) else one, .little);
+            }
+        }
+        try tt.expectEqual(@as(u32, mach.EV_FAULT), try p.go(regs, 1000));
+        try tt.expectEqual(@as(u64, 0x10014), p.m[0].regs.pc);
+    }
+}
+
 test "a64 jit branch: a self-loop runs inside a region as a guest: exact budgets, epoch stops" {
     var p = try Pair.init();
     defer p.deinit();

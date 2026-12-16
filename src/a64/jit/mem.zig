@@ -89,6 +89,8 @@ pub const Ext = struct {
     plan: [max_plan_ops]Plan = @splat(.{}),
     // Instructions preceding this unrolled pass, not yet charged to jl.
     batch_charge: ?u8 = null,
+    fp_resume: [max_batch_ops]u8 = @splat(0),
+    lane_width: u8 = 0, // log2 of the widest V write in a strip, in bytes
     head_lo: [max_clusters]i64 = @splat(0),
     head_span: [max_clusters]u16 = @splat(0),
     // Region-wide loop-invariant hoist state (set once by beginRegion)
@@ -1275,6 +1277,7 @@ fn planStreams(e: *Emit, o: []const Op, syms: *const [32]SymVal, first: usize, l
 const Bound = struct {
     cmp: Op,
     passes: u8,
+    fp: bool,
     advance: u64 = 0,
     stride: ?u8 = null,
 
@@ -1321,6 +1324,7 @@ fn batchBound(e: *Emit, o: []const Op) ?Bound {
     const mask = @as(u16, term.d) | (@as(u16, term.e) << 8);
     if (mask != ops.condMask(1) and mask != ops.condMask(3) and mask != ops.condMask(9)) return null;
     var stream = false;
+    var fp = false;
     var passes: u8 = if (o.len > 8) 4 else 8;
     var side = false;
     var flags: ?Op = null;
@@ -1337,7 +1341,12 @@ fn batchBound(e: *Emit, o: []const Op) ?Bound {
                 else => return null,
             },
             .alu, .bits => {},
-            .none => return null,
+            .none => {
+                if (!e.x.fp_loop) return null;
+                const f = gen_ops.decode(op.aux()) orelse return null;
+                if (!gen_ops.loopArithmetic(f)) return null;
+                fp = true;
+            },
             .branch => {
                 if (side or !ops.isSide(op.h) or (op.h == .bcond_x and flags == null)) return null;
                 side = true;
@@ -1359,7 +1368,7 @@ fn batchBound(e: *Emit, o: []const Op) ?Bound {
     }
     if (!stream) return null;
     const cmp = flags orelse return null;
-    var bound = Bound{ .cmp = cmp, .passes = passes };
+    var bound = Bound{ .cmp = cmp, .fp = fp, .passes = passes };
     if (cmp.h == .adds_i and cmp.f != 0) {
         bound.advance = passes * ~cmp.imm;
         return bound;
@@ -1381,6 +1390,14 @@ fn charge(e: *Emit, n: u64) void {
     e.set(jc.l_jl);
 }
 
+/// The scalar result is out of range. Resume the ordinary loop at the
+/// operation itself, not its loads (which may already have written back).
+pub fn resumeFp(e: *Emit, k: usize) void {
+    charge(e, e.x.mem.batch_charge.?);
+    e.op(W.br);
+    e.uleb(e.nest - e.x.mem.fp_resume[k]);
+}
+
 /// Keep every guest operation and back-edge poll, sharing the page,
 /// budget and trip checks. Entry, page changes and tails run normally.
 pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
@@ -1389,12 +1406,33 @@ pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     const batch = bound.passes;
     const body = o[0 .. o.len - 1];
     const n: u64 = b.ninsn;
+    if (bound.fp) {
+        // Each block ends immediately before its ordinary FP operation.
+        var k = body.len;
+        while (k > 0) {
+            k -= 1;
+            const op = body[k];
+            if (op.h == .generic) {
+                const f = gen_ops.decode(op.aux()).?;
+                e.x.mem.lane_width = @max(e.x.mem.lane_width, 2 + f.h);
+                e.open(W.block, W.void_t);
+                e.x.mem.fp_resume[k] = @intCast(e.nest);
+            } else if (isVLoad(op.h)) {
+                e.x.mem.lane_width = @max(e.x.mem.lane_width, if (op.h == .ldr_v) op.d else 4);
+            }
+        }
+    }
     e.open(W.block, W.void_t); // ordinary pass
     e.get(jc.l_jl);
     e.k64(n * batch);
     e.op(W.i64_lt_u);
     e.ops(&.{ W.br_if, 0 });
     bound.check(e);
+    if (bound.fp) {
+        e.get(gen_ops.loop_fp);
+        e.op(W.i64_eqz);
+        e.ops(&.{ W.br_if, 0 });
+    }
     // Live cursors advance by small, nonnegative strides. Testing the
     // final cursor covers every intermediate one; expired limits fail too.
     for (e.x.mem.plan[0..body.len]) |p| {
@@ -1422,7 +1460,7 @@ pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                 .mem => emit(e, op, at),
                 .alu => jit.alu.emit(e, op, at),
                 .bits => jit.bits.emit(e, op, at),
-                .none => unreachable,
+                .none => gen_ops.emit(e, gen_ops.decode(op.aux()).?, at),
                 .branch => {
                     jit.branch.taken(e, op);
                     e.open(W.@"if", W.void_t);
