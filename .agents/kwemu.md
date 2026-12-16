@@ -234,8 +234,11 @@ backward and indirect ones go through the `br_table`. An indirect branch
 normally compares against every member in turn, a RET only against members
 that follow a BL or BLR (or start a page). Dense A64 regions sharing a BR
 can instead index a table prefix by aligned target PC; holes leave the
-region and matches go to checked entries. `cpu.jit.cur` names the member
-a region left from.
+region and matches go to checked entries. Identical dispatch suffixes
+can share one copy; a surviving unsigned byte scaled by four from a
+known base can directly select one of 256 checked entries or holes.
+`cpu.jit.cur` names the member a region left from, even in a shared
+suffix: a hand-back recovers the op index from that member's length.
 
 - **Home and guest members.** A block's state word names one region, its
   home (`compiled | member << 16 | pool entry`), and `run` enters it only

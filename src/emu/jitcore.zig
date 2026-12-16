@@ -1108,6 +1108,10 @@ pub const Region = struct {
     /// Optional v1 br_table prefix for indirect branches to a compact PC range.
     pc_base: u64 = 0,
     pc_words: usize = 0,
+    /// Identical suffix of dense handlers, and a local proven to index
+    /// the checked PC prefix directly (if the ISA can supply one).
+    tail_len: usize = 0,
+    index_local: ?u32 = null,
     /// v2 (`emitRegionV2` sets them): per member, its cluster (function 1 +
     /// cluster holds it) and its position in that function's `br_table`.
     cl: [max_members]u8 = undefined,
@@ -1274,6 +1278,8 @@ pub fn Jit(comptime I: type) type {
             chain: bool = false,
             /// The ISA used a standalone loop optimisation lost in a region.
             specialised: bool = false,
+            /// Nonzero only while emitting a shared dispatch suffix.
+            tail_ops: usize = 0,
             /// Base index in `__indirect_function_table` (constant for this CPU instance).
             slot_base: u32 = 0,
 
@@ -1464,6 +1470,16 @@ pub fn Jit(comptime I: type) type {
             /// Leave the function: hand op k (at pc) back to the interpreter.
             pub fn handBack(e: *Emit, k: usize, pc: u64) void {
                 e.exit(pc, k);
+                if (e.tail_ops != 0) {
+                    // Prefix lengths vary. Recover the op index in the
+                    // actual source member, not the representative suffix.
+                    e.get(l_cur);
+                    e.addr();
+                    e.mem(W.i64_load16_u, 1, @offsetOf(Block, "ninsn"));
+                    e.k64(e.tail_ops - k);
+                    e.op(W.i64_sub);
+                    e.set(I.l_code);
+                }
                 e.brExit();
             }
 
@@ -1614,7 +1630,8 @@ pub fn Jit(comptime I: type) type {
                 if (pos_t > pos_cur) {
                     // Structured forward branch directly to member t's checked entry,
                     // bypassing the dispatch loop and br_table indirect jump.
-                    const nest_target = rg.top + 2 * @as(u32, @intCast(rg.k)) - 2 * @as(u32, @intCast(pos_t));
+                    const labels: u32 = @intCast(2 * (rg.k - pos_t));
+                    const nest_target = rg.top + labels + @as(u32, @intFromBool(rg.tail_len != 0));
                     e.op(W.br);
                     e.uleb(e.nest - nest_target);
                 } else {
@@ -1767,7 +1784,7 @@ pub fn Jit(comptime I: type) type {
             /// then continue at a member or leave ("done": `run` refunds
             /// nothing).
             pub fn regionSide(e: *Emit, rg: *Region, pc: u64, k: usize, b: *const Block) void {
-                const refund = b.ninsn - (k + 1);
+                const refund = (if (e.tail_ops != 0) e.tail_ops else b.ninsn) - (k + 1);
                 if (refund > 0) {
                     e.get(l_jl);
                     e.k64(refund);
@@ -2947,33 +2964,66 @@ pub fn Jit(comptime I: type) type {
             if (rg.pc_words != 0) e.open(W.block, W.void_t); // nonmember PC
             e.open(W.loop, W.void_t);
             rg.top = e.nest;
+            if (rg.tail_len != 0) e.open(W.block, W.void_t); // shared suffix
+            const miss = 2 * k + 1 + @intFromBool(rg.tail_len != 0);
             for (0..2 * k) |_| e.open(W.block, W.void_t);
             e.get(l_next);
             e.op(W.i32_wrap);
             e.op(W.br_table);
             e.uleb(rg.pc_words + 2 * k);
-            // A hole leaves with the indirect branch's original pc and code.
+            // A hole exits with the original PC (reconstructed below for
+            // a proven index). No PC can dispatch to an unchecked label.
             for (0..rg.pc_words) |i| {
-                e.uleb(if (rg.memberAt(rg.pc_base + i * 4)) |t| 2 * t else 2 * k + 1);
+                e.uleb(if (rg.memberAt(rg.pc_base + i * 4)) |t| 2 * t else miss);
             }
             for (0..2 * k) |i| e.uleb(i);
-            e.uleb(if (rg.pc_words == 0) 2 * k - 1 else 2 * k + 1);
+            e.uleb(if (rg.pc_words == 0) 2 * k - 1 else miss);
             for (list) |m| {
                 e.close();
                 checkedEntry(e, rg, m);
                 e.close();
                 emitMember(e, cpu, rg, m);
             }
+            if (rg.tail_len != 0) {
+                e.close();
+                // Only the ops and PC are shared. l_cur still names the
+                // member that ran, for hand-backs and interrupt reporting.
+                const b = rg.block(rg.cur);
+                const tail = I.ops(cpu, b)[b.n - rg.tail_len ..];
+                e.tail_ops = rg.tail_len;
+                I.beginMember(e, tail);
+                var pc = b.end_pc -% (4 * rg.tail_len);
+                for (tail, 0..) |op, i| {
+                    I.emitOp(e, op, i, pc, b, false);
+                    pc = I.nextPc(op, pc);
+                }
+                if (rg.index_local) |index| {
+                    e.get(index);
+                    e.set(l_next);
+                    e.ops(&.{ W.br, 0 });
+                } else e.dispatchPc(rg);
+                e.tail_ops = 0;
+            }
             e.close();
             if (rg.pc_words != 0) {
                 e.close();
+                if (rg.index_local != null) {
+                    e.get(l_next);
+                    e.k64(2);
+                    e.op(W.i64_shl);
+                    e.k64(rg.pc_base);
+                    e.op(W.i64_add);
+                    e.set(I.l_npc);
+                    e.k64(code_done);
+                    e.set(I.l_code);
+                }
                 e.statInc(Jx.region_out);
             }
         }
 
         fn emitMember(e: *Emit, cpu: *Cpu, rg: *Region, m: usize) void {
             const b = rg.block(m);
-            const all = I.ops(cpu, b);
+            const all = I.ops(cpu, b)[0 .. b.n - rg.tail_len];
             var u: usize = 0;
             while (u < all.len and I.supported(all[u])) u += 1;
             rg.cur = m;
@@ -2982,7 +3032,7 @@ pub fn Jit(comptime I: type) type {
             e.setMember(rg, m);
             // A self-loop (a guest: its home is a module of its own) branches
             // back to its start through `backEdge`, as in that module.
-            const self_loop = u == all.len and I.selfLoop(all[all.len - 1], b);
+            const self_loop = rg.tail_len == 0 and u == all.len and I.selfLoop(all[all.len - 1], b);
             if (self_loop and @hasDecl(I, "loopPreheader")) I.loopPreheader(e, b, all[0..u]);
             e.open(W.loop, W.void_t);
             rg.self = e.nest;
@@ -2993,6 +3043,10 @@ pub fn Jit(comptime I: type) type {
             }
             if (u < all.len) {
                 e.handBack(u, pc);
+            } else if (rg.tail_len != 0) {
+                I.sync(e);
+                e.op(W.br);
+                e.uleb(e.nest - (rg.top + 1));
             } else {
                 // Direct region terminators already branched on every path; indirect
                 // and leaving terminators finish through memberTail + region_out.

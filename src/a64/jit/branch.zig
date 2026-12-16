@@ -221,6 +221,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .br, .blr => {
             jit.sync(e);
+            // A proven table index only needs the target PC on a hole.
+            if (e.tail_ops != 0 and e.rg.?.index_local != null) return;
             // The target first: BLR X30 jumps to the old x30.
             cm.get(e, o.b);
             // c.untag: the target and its bit 55 copied over the top byte.
@@ -370,6 +372,61 @@ pub fn prepareDispatch(cpu: *kwemu.Cpu, rg: *Region) void {
     if (words > 16 * rg.n) return;
     rg.pc_base = lo;
     rg.pc_words = @intCast(words);
+    rg.tail_len = commonTail(cpu, rg);
+    if (rg.tail_len >= 4) byteIndex(rg, jit.ops(cpu, first)[first.n - rg.tail_len ..], lo, hi);
+}
+
+/// Same end PC does not imply the same execution path. Match contiguous
+/// decoded ops backwards and keep internal branches in the member.
+fn commonTail(cpu: *kwemu.Cpu, rg: *const Region) usize {
+    const first = jit.ops(cpu, rg.block(0));
+    var n: usize = 0;
+    outer: while (n < first.len) : (n += 1) {
+        const op = first[first.len - n - 1];
+        if (!jit.supported(op)) break;
+        switch (jit.family(op.h)) {
+            .none => break,
+            .branch => if (n != 0 and (!ops.isSide(op.h) or rg.memberAt(op.imm) != null)) break,
+            else => {},
+        }
+        for (1..rg.n) |m| {
+            const other = jit.ops(cpu, rg.block(m));
+            if (n >= other.len or @as(u128, @bitCast(other[other.len - n - 1])) != @as(u128, @bitCast(op))) break :outer;
+        }
+    }
+    if (n < 3) return 0;
+    // The common entry starts without a member-specific flag recipe.
+    for (first[first.len - n ..]) |op| {
+        const u = jit.usage(op);
+        if (u.flags_read) return 0;
+        if (u.flags_write) break;
+    }
+    return n;
+}
+
+fn lastWriter(code: []const Op, reg: u8) ?usize {
+    var i = code.len;
+    while (i != 0) {
+        i -= 1;
+        if (jit.usage(code[i]).write & cm.xbit(reg) != 0) return i;
+    }
+    return null;
+}
+
+/// ADR + an unsigned byte scaled by four enumerates at most 256 PCs.
+/// If the byte survives to BR, use it as the dispatch index directly.
+fn byteIndex(rg: *Region, tail: []const Op, lo: u64, hi: u64) void {
+    const i = lastWriter(tail, tail[tail.len - 1].b) orelse return;
+    const add = tail[i];
+    if (add.h != .addsub_r or add.g != 0 or add.d != 2 or add.e != 0 or add.imm != std.math.maxInt(u64)) return;
+    if (lastWriter(tail[i..], add.c) != null) return;
+    const base = tail[lastWriter(tail[0..i], add.b) orelse return];
+    const byte = tail[lastWriter(tail[0..i], add.c) orelse return];
+    if (base.h != .movi or base.imm & 3 != 0 or base.imm > lo or hi - base.imm >= 1024 or base.imm >> 48 != 0) return;
+    if ((byte.h != .ldr8_r and byte.h != .ldr8_i) or byte.d != 0) return;
+    rg.pc_base = base.imm;
+    rg.pc_words = 256;
+    rg.index_local = cm.local(add.c);
 }
 
 /// After member b's terminator `last`: handle indirect jumps (RET only
@@ -1112,6 +1169,65 @@ test "a64 jit branch: dense BR dispatch enters only exact, checked member PCs" {
     }
     regs.x[21] = 0x10010;
     try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 31));
+}
+
+test "a64 jit branch: shared tail uses each handler's op index on faults and side exits" {
+    var p = try Pair.init();
+    defer p.deinit();
+    const tail = 0x10100;
+    var words: [72]u32 = @splat(svc);
+    for (0..4) |i| {
+        // Distinct prefix lengths, including the followed B to the common tail.
+        words[8 * i] = movz(6, @intCast(i));
+        for (0..i) |j| words[8 * i + j + 1] = movz(7, @intCast(j));
+        const jump = 8 * i + i + 1;
+        words[jump] = encB(0x10000 + 4 * jump, tail);
+    }
+    words[64..70].* = .{
+        0xb866_782e, // ldr w14, [x1, x6, lsl #2]
+        0x7100_0ddf, // cmp w14, #3
+        encBcond(8, tail + 8, 0x10140), // b.hi out
+        encAdr(16, tail + 12, 0x10000),
+        0x386e_6851, // ldrb w17, [x2, x14]
+        0x8b11_0a10, // add x16, x16, x17, lsl #2
+    };
+    for ([_]bool{ false, true }) |clobber| {
+        // Overwriting the byte after ADD must disable direct indexing.
+        words[70] = if (clobber) movz(17, 255) else encBr(16);
+        words[71] = encBr(16);
+        p.load(&words, &.{});
+        for (&p.m) |*m| {
+            for (0..4) |i| {
+                m.at(0x40000 + i * 4)[0] = @intCast(i);
+                m.at(0x40100 + i)[0] = @intCast(8 * ((i + 1) % 4));
+                _ = try m.cpu.lookupIn(tier.Blocks, 0x10000 + 32 * i);
+            }
+            try m.cpu.probe(0x40000, .read);
+        }
+        for (0..4) |i| {
+            var regs: Regs = .{ .pc = 0x10000 + 32 * i, .nzcv = 0x9000_0000 };
+            regs.x[1] = 0x40000;
+            regs.x[2] = 0x40100;
+            for (1..51) |budget| _ = try p.go(regs, budget);
+            for ([_]usize{ 1, 2 }) |reg| {
+                var fault = regs;
+                fault.x[reg] = 0x50000;
+                try tt.expectEqual(@as(u32, mach.EV_FAULT), try p.go(fault, 100));
+                try tt.expectEqual(@as(u64, if (reg == 1) tail else tail + 16), p.m[0].regs.pc);
+            }
+            for (&p.m) |*m| m.at(0x40000 + i * 4)[0] = 4;
+            try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 100));
+            for (&p.m) |*m| m.at(0x40000 + i * 4)[0] = @intCast(i);
+        }
+        if (jc.enabled) try tt.expect(regionFormed(&p.m[0]));
+        // A hole at the end of the full byte range must exit to the real PC.
+        for (&p.m) |*m| m.at(0x40100)[0] = 255;
+        var regs: Regs = .{ .pc = 0x10000 };
+        regs.x[1] = 0x40000;
+        regs.x[2] = 0x40100;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 100));
+        try tt.expectEqual(@as(u64, 0x10400), p.m[0].regs.pc);
+    }
 }
 
 /// A self-loop entered from a region: A: movz x3, #3; cbz x9, L. L
