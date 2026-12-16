@@ -1027,16 +1027,15 @@ pub const Error = error{ Unsupported, Overflow };
 // A compiled module holds a region: up to `max_members` decoded blocks
 // (members), on any number of pages, not just one block. Guest registers
 // stay in wasm locals across the whole region: a member that leaves through
-// its terminator (an indirect jump compares its target against every
-// member's pc) or a side exit towards a member (itself included) continues
+// its terminator or a side exit towards a member (itself included) continues
 // there inside the module, through a `loop` over a `br_table`. The table has
 // two entries per member: its checked entry (the checks below, then the
 // member) and the member itself (only for the member `run` entered; an
 // indirect jump to the start of the member being run continues in the
-// member's own loop). A branch site only sets the index and branches to the
-// loop, so a module carries the checks once per member, not once per branch
-// site and target. Only exits to other pcs, hand-backs and stops return to
-// `run`.
+// member's own loop). A dense dispatch region can also have a prefix indexed
+// by the exact target word address, pointing only at checked entries.
+// A module carries the checks once per member, not once per branch site
+// and target. Only exits to other pcs, hand-backs and stops return to `run`.
 //
 // Home and guest members: a block's `st` names one region, its home, and
 // `run` enters the block only through that module. A region may also hold
@@ -1105,6 +1104,9 @@ pub const Region = struct {
     /// Nesting levels of the dispatch loop and of the current member's loop.
     top: u32 = 0,
     self: u32 = 0,
+    /// Optional v1 br_table prefix for indirect branches to a compact PC range.
+    pc_base: u64 = 0,
+    pc_words: usize = 0,
     /// v2 (`emitRegionV2` sets them): per member, its cluster (function 1 +
     /// cluster holds it) and its position in that function's `br_table`.
     cl: [max_members]u8 = undefined,
@@ -1579,6 +1581,21 @@ pub fn Jit(comptime I: type) type {
                 e.close();
             }
 
+            /// Rotate misalignment into the high bits and bound the full i64
+            /// before i32.wrap, so no address can alias an unchecked entry.
+            pub fn dispatchPc(e: *Emit, rg: *const Region) void {
+                e.get(I.l_npc);
+                e.k64(rg.pc_base);
+                e.op(W.i64_sub);
+                e.k64(2);
+                e.op(W.i64_rotr);
+                e.tee(l_next);
+                e.k64(rg.pc_words);
+                e.op(W.i64_lt_u);
+                e.op(W.br_if);
+                e.uleb(e.nest - rg.top);
+            }
+
             /// Branch to member t's checked entry. A branch to the start of the
             /// member being run (an indirect jump) needs no op or generation
             /// test, and continues in the member's own loop.
@@ -1619,7 +1636,7 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.br);
                     e.uleb(e.nest - nest_target);
                 } else {
-                    e.k64(2 * @as(u64, pos_t));
+                    e.k64(rg.pc_words + 2 * @as(u64, pos_t));
                     e.set(l_next);
                     e.op(W.br);
                     e.uleb(e.nest - rg.top);
@@ -2845,13 +2862,14 @@ pub fn Jit(comptime I: type) type {
         }
 
         /// The body of a region (inside the exit block): dispatch to the entered
-        /// member, then every member, each after its checked entry. The `br_table`
-        /// targets are, in order, checked entry 0, member 0, checked entry 1, ...:
+        /// member, then every member, each after its checked entry. After the
+        /// optional PC prefix the `br_table` targets are, in order, checked
+        /// entry 0, member 0, checked entry 1, ...:
         /// a checked entry falls through into its member, and a member never falls
         /// through (every path of it ends in a branch).
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
             // l_cur = cpu.jit.cur (the entered member), l_g = 1 << m (entered
-            // member is checked), l_next = 2 * m + 1. Load cur->jx.st once.
+            // member is checked), l_next = pc_words + 2 * m + 1. Load cur->jx.st once.
             e.get(l_cpu);
             e.addr();
             e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
@@ -2869,8 +2887,8 @@ pub fn Jit(comptime I: type) type {
             e.set(l_g); // the entered member is checked (run looked it up)
             e.k64(1);
             e.op(W.i64_shl);
-            e.k64(1);
-            e.op(W.i64_or);
+            e.k64(rg.pc_words + 1);
+            e.op(if (rg.pc_words == 0) W.i64_or else W.i64_add);
             e.set(l_next);
             var all: [max_members]u8 = undefined;
             for (0..rg.n) |m| all[m] = @intCast(m);
@@ -2882,15 +2900,20 @@ pub fn Jit(comptime I: type) type {
         fn emitMembersOf(e: *Emit, cpu: *Cpu, rg: *Region, list: []const u8) void {
             const k = list.len;
             rg.k = k;
+            if (rg.pc_words != 0) e.open(W.block, W.void_t); // nonmember PC
             e.open(W.loop, W.void_t);
             rg.top = e.nest;
             for (0..2 * k) |_| e.open(W.block, W.void_t);
             e.get(l_next);
             e.op(W.i32_wrap);
             e.op(W.br_table);
-            e.uleb(2 * k);
+            e.uleb(rg.pc_words + 2 * k);
+            // A hole leaves with the indirect branch's original pc and code.
+            for (0..rg.pc_words) |i| {
+                e.uleb(if (rg.memberAt(rg.pc_base + i * 4)) |t| 2 * t else 2 * k + 1);
+            }
             for (0..2 * k) |i| e.uleb(i);
-            e.uleb(2 * k - 1);
+            e.uleb(if (rg.pc_words == 0) 2 * k - 1 else 2 * k + 1);
             for (list) |m| {
                 e.close();
                 checkedEntry(e, rg, m);
@@ -2898,6 +2921,10 @@ pub fn Jit(comptime I: type) type {
                 emitMember(e, cpu, rg, m);
             }
             e.close();
+            if (rg.pc_words != 0) {
+                e.close();
+                e.statInc(Jx.region_out);
+            }
         }
 
         fn emitMember(e: *Emit, cpu: *Cpu, rg: *Region, m: usize) void {

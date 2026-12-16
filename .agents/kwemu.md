@@ -231,9 +231,11 @@ to `run`, or enter the next module themselves (Chaining). Members are
 emitted in reverse post-order of their static edges, so a branch to a
 later member is a structured `br` straight to its checked entry and only
 backward and indirect ones go through the `br_table`. An indirect branch
-compares against every member in turn, a RET only against members that
-follow a BL or BLR (or start a page). `cpu.jit.cur` names the member a
-region left from.
+normally compares against every member in turn, a RET only against members
+that follow a BL or BLR (or start a page). Dense A64 regions sharing a BR
+can instead index a table prefix by aligned target PC; holes leave the
+region and matches go to checked entries. `cpu.jit.cur` names the member
+a region left from.
 
 - **Home and guest members.** A block's state word names one region, its
   home (`compiled | member << 16 | pool entry`), and `run` enters it only
@@ -290,8 +292,8 @@ region left from.
   returns, except after an interpreter call that stored into decoded code
   or ran IC IVAU, which clears l_g (`forgetChecks`). Checking every entry
   cost the hop-heavy harness guests 11-16% (fib, sha, interp; 2026-12-01).
-  Then it charges m. An
-  indirect branch to the start of the running member tests only `jl` and
+  Then it charges m. Outside dense dispatch, an indirect branch to the
+  start of the running member tests only `jl` and
   `*irqp`. A failed check returns "done" with pc = m's start, and `run`
   looks m up. The checks exist once per member, and a branch site is 6
   bytes (an indirect target 18); inline checks per site would be 40% of

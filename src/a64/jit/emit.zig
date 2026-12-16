@@ -298,7 +298,8 @@ pub fn blockUse(o: []const Op) Use {
     return u;
 }
 
-pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
+pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *jc.Region, use: Use) void {
+    branch.prepareDispatch(cpu, rg);
     mem.beginRegion(e, cpu, rg, use);
     alu.beginRegion(e, cpu, rg);
 }

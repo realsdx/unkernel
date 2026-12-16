@@ -15,7 +15,8 @@
 //!    a `select` between the target and b.end_pc for a conditional one, the
 //!    register for br/blr) and fall through to the block's end; in a region
 //!    the core then calls `memberTail`, which branches to the members the
-//!    terminator may reach (br/blr compare l_npc with every member's pc; a
+//!    terminator may reach (br/blr compare l_npc with member PCs or index
+//!    the dispatch loop's table for a dense group of BR targets; a
 //!    target that is no member, misaligned or not,
 //!    leaves to `run`, which raises what the interpreter would);
 //!  - a terminator whose target is the block's start (`at.self_loop`; a
@@ -296,9 +297,31 @@ fn isCallReturnSite(tb: *const Block) bool {
     return (prev & 0xfc00_0000 == 0x9400_0000) or (prev & 0xffff_fc1f == 0xd63f_0000);
 }
 
-/// After member b's terminator `last`: handle indirect jumps (comparing l_npc
-/// with every member; RET only compares with call return sites) and report
-/// whether `branch.emit` already left on every path (so `emitMember` can omit
+/// Superblocks following the same switch dispatch end at the same BR.
+/// Share one exact, PC-indexed set of checked labels instead of emitting
+/// a compare for every source/target pair. Leave sparse regions alone.
+pub fn prepareDispatch(cpu: *kwemu.Cpu, rg: *Region) void {
+    if (rg.n < 4) return;
+    const first = rg.block(0);
+    var lo = first.pc;
+    var hi = lo;
+    for (0..rg.n) |m| {
+        const b = rg.block(m);
+        if (b.end_pc != first.end_pc) return;
+        const last = jit.ops(cpu, b)[b.n - 1];
+        if (last.h != .br or last.d != 0) return;
+        lo = @min(lo, b.pc);
+        hi = @max(hi, b.pc);
+    }
+    const words = (hi - lo) / 4 + 1;
+    if (words > 16 * rg.n) return;
+    rg.pc_base = lo;
+    rg.pc_words = @intCast(words);
+}
+
+/// After member b's terminator `last`: handle indirect jumps (RET only
+/// compares with call return sites) and report whether `branch.emit`
+/// already left on every path (so `emitMember` can omit
 /// the trailing `region_out` + `brExit`).
 pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
     switch (last.h) {
@@ -310,6 +333,8 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
         .br => {
             if (last.d != 0) {
                 for (0..rg.n) |t| if (isCallReturnSite(rg.block(t))) e.targetIf(rg, t);
+            } else if (rg.pc_words != 0) {
+                e.dispatchPc(rg);
             } else {
                 for (0..rg.n) |t| e.targetIf(rg, t);
             }
@@ -895,6 +920,66 @@ test "a64 jit branch: close an inner loop at its decision or a followed jump's f
     try tt.expectEqual(@as(u8, 2), loop.ninsn);
     try tt.expectEqual(ops.H.goto, jit.ops(cpu, loop)[loop.n - 1].h);
     for (1..17) |budget| _ = try p.go(regs, budget);
+}
+
+test "a64 jit branch: dense BR dispatch enters only exact, checked member PCs" {
+    var p = try Pair.init();
+    defer p.deinit();
+    // Four handlers share a table load; SUBS; BR X16. CBZ takes the same cycle
+    // by static side exits, including a backward edge through the table.
+    var w: [19]u32 = @splat(svc);
+    for (0..4) |i| {
+        const pc = 0x10000 + 16 * i;
+        const next = 0x10000 + 16 * ((i + 1) % 4);
+        w[4 * i] = if (i == 3) 0xaa15_03f0 else encAdr(16, pc, next); // last: mov x16, x21
+        w[4 * i + 1] = encCbz(true, false, 20, pc + 4, next);
+        w[4 * i + 2] = encB(pc + 8, 0x10040);
+    }
+    w[16] = 0xf864_6862; // ldr x2, [x3, x4]
+    w[17] = 0xf100_0421; // subs x1, x1, #1
+    w[18] = encBr(16);
+    p.load(&w, &.{});
+    for (&p.m) |*m| {
+        try m.cpu.probe(0x40000, .read);
+    }
+    var regs: Regs = .{ .pc = 0x10000 };
+    regs.x[1] = 3;
+    regs.x[3] = 0x40000;
+    regs.x[20] = 1;
+    regs.x[21] = 0x0100_0000_0001_0000;
+    if (jc.enabled) {
+        const m = &p.m[0];
+        for (0..4) |i| _ = try m.cpu.lookupIn(tier.Blocks, 0x10000 + 16 * i);
+        var irq: u32 = 0;
+        m.cpu.irq_pending = &irq;
+        jt.hook = .{ .irq = &irq };
+        defer {
+            jt.hook = .{};
+            m.cpu.irq_pending = null;
+        }
+        m.regs = regs;
+        try tt.expectEqual(@as(u32, mach.EV_INTERRUPT), m.run(100));
+        try tt.expectEqual(@as(u64, 4), m.cpu.priv.jit.members_total);
+        try tt.expectEqual(@as(u64, 6), m.cpu.icount);
+        try tt.expectEqual(@as(u64, 0x10010), m.regs.pc);
+    }
+    for ([_]u64{ 0, 1 }) |selector| {
+        regs.x[20] = selector;
+        for (1..42) |budget| _ = try p.go(regs, budget);
+    }
+    regs.pc = 0x10030;
+    // A hole, beyond the prefix, unaligned, and an i32 alias after /4.
+    for ([_]u64{ 0x1000c, 0x1003c, 0x10001, 0x4_0001_0000 }) |pc| {
+        regs.x[21] = pc;
+        _ = try p.go(regs, 31);
+    }
+    // The source revalidates, but its target has changed.
+    for (&p.m) |*m| {
+        std.mem.writeInt(u32, m.at(0x10010)[0..4], svc, .little);
+        m.cpu.flushAll();
+    }
+    regs.x[21] = 0x10010;
+    try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 31));
 }
 
 /// A self-loop entered from a region: A: movz x3, #3; cbz x9, L. L
