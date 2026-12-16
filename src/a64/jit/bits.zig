@@ -4,20 +4,21 @@
 //! and flags"). Semantics: opexec.zig. Every kind of the family is
 //! translated, a few wasm i64 ops each with the op's shift counts and masks
 //! as constants: ubfm/sbfm/bfm are shl/shr(_s)/shl (+ and), extr a
-//! shr/shl/or; the variable shifts use wasm's own count masking (i64 ops for
+//! rotate or shr/shl/or; the variable shifts use wasm's own count masking (i64 ops for
 //! X, i32 ops on the low halves for W, zero-extended); madd/maddl i64.mul;
 //! umulh/smulh use wide multiplication when available, otherwise a 32x32
 //! decomposition (`mulhu`, with a sign correction for smulh); udiv/sdiv guard
 //! the zero divisor (result 0) and, for sdiv, MIN / -1 (wasm traps on both; -1 is
 //! done as a negation), W forms on the low halves as dp_reg.sdiv does;
-//! rev1: i64.clz/i32.clz, byte and bit reversals by mask swaps (MVP wasm
-//! has no bswap or bit reverse). None of them touches NZCV.
+//! rev1: i64.clz/i32.clz, byte and bit reversals by masked rotates or
+//! mask swaps (MVP wasm has no bswap or bit reverse). None touches NZCV.
 
 const std = @import("std");
 const ops = @import("../ops.zig");
 const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
 const cm = @import("common.zig");
+const alu = @import("alu.zig");
 const Op = ops.Op;
 const Use = jit.Use;
 const Emit = jit.Emit;
@@ -149,19 +150,19 @@ fn mulCorr(e: *Emit, s: u8, other: u8) void {
 pub fn emit(e: *Emit, o: Op, at: At) void {
     _ = at;
     switch (o.h) {
-        .ubfm => { // ((b << d) >> e) << f
-            cm.get(e, o.b);
-            shift(e, W.i64_shl, o.d);
-            shift(e, W.i64_shr_u, o.e);
-            shift(e, W.i64_shl, o.f);
-            cm.set(e, o.a);
-        },
-        .sbfm => { // (((b << d) >>a e) << f) & (~0 >> g)
-            cm.get(e, o.b);
-            shift(e, W.i64_shl, o.d);
-            shift(e, W.i64_shr_s, o.e);
-            shift(e, W.i64_shl, o.f);
-            mask(e, ones >> @intCast(o.g));
+        .ubfm, .sbfm => {
+            const signed = o.h == .sbfm;
+            if (o.d == 32 and o.f == 0) { // W LSR/ASR, or a field ending at bit 31 (including SXTW)
+                lo32(e, o.b);
+                alu.wordShift(e, o.e - 32, if (signed) W.i32_shr_s else W.i32_shr_u);
+                e.op(if (signed and o.g == 0) W.i64_ext_s else W.i64_ext_u);
+            } else {
+                cm.get(e, o.b);
+                shift(e, W.i64_shl, o.d);
+                shift(e, if (signed) W.i64_shr_s else W.i64_shr_u, o.e);
+                shift(e, W.i64_shl, o.f);
+                if (signed) mask(e, ones >> @intCast(o.g));
+            }
             cm.set(e, o.a);
         },
         .bfm => { // ((a & ~imm) | ((b << d) >> e) << f) & (~0 >> g)
@@ -177,7 +178,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .extr => { // EXTR(b:c, d) at 64 (e = 0) or 32 bits, d in 1..63
             const lsb: u64 = o.d;
-            if (o.e == 0) {
+            if (o.b == o.c) {
+                alu.ror(e, o.b, o.d, o.e != 0);
+                if (o.e != 0) e.op(W.i64_ext_u);
+            } else if (o.e == 0) {
                 cm.get(e, o.c);
                 shift(e, W.i64_shr_u, lsb);
                 cm.get(e, o.b);
@@ -337,6 +341,17 @@ fn sdiv(e: *Emit, o: Op) void {
 fn rev1(e: *Emit, o: Op) void {
     const w = o.e != 0;
     const t = cm.l_t;
+    if (w and o.d == 2) { // REV W: rotate the even and odd bytes in opposite directions.
+        lo32(e, o.b);
+        alu.wordShift(e, 8, W.i32_rotl);
+        e.k32(0x00ff_00ff);
+        e.op(W.i32_and);
+        lo32(e, o.b);
+        alu.wordShift(e, 8, W.i32_rotr);
+        e.k32(@bitCast(@as(u32, 0xff00_ff00)));
+        e.ops(&.{ W.i32_and, W.i32_or, W.i64_ext_u });
+        return cm.set(e, o.a);
+    }
     switch (o.d) {
         0, 1, 2, 3 => {
             cm.get(e, o.b);
@@ -351,7 +366,7 @@ fn rev1(e: *Emit, o: Op) void {
             // each word of t is reversed (by bits or bytes) in place now
             e.get(t);
             if (w) {
-                mask(e, 0xffff_ffff); // RBIT W, REV16 W, REV W
+                mask(e, 0xffff_ffff); // RBIT W, REV16 W
             } else if (o.d == 0 or o.d == 3) {
                 e.k64(32); // RBIT, REV: swap the words too
                 e.op(W.i64_rotr);
@@ -396,7 +411,7 @@ pub fn sync(e: *Emit) void {
 // ---- tests (kindtest.zig) -----------------------------------------------------------
 
 const kt = @import("kindtest.zig");
-const Rel = @import("alu.zig").Rel;
+const Rel = alu.Rel;
 
 /// A bitfield field (immr, imms) value, edges often.
 fn bf(r: std.Random, sf: u32) u32 {

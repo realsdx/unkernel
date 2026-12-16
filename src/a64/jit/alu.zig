@@ -693,7 +693,7 @@ fn materialise(e: *Emit) void {
 const ones: u64 = std.math.maxInt(u64);
 
 /// The low word is on the stack as an i32.
-fn wordShift(e: *Emit, n: u8, op: u8) void {
+pub fn wordShift(e: *Emit, n: u8, op: u8) void {
     if (n == 0) return;
     e.k32(n);
     e.op(op);
@@ -798,7 +798,7 @@ fn logicFlags(e: *Emit, at: At, cw: u6, dst: u8) void {
 }
 
 /// Push slot rotated right by n as an i64 (X) or an i32 (W).
-fn ror(e: *Emit, slot: u8, n: u8, w: bool) void {
+pub fn ror(e: *Emit, slot: u8, n: u8, w: bool) void {
     if (slot == ops.zr) return if (w) e.k32(0) else e.k64(0);
     cm.get(e, slot);
     if (w) {
