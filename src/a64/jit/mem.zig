@@ -76,6 +76,11 @@ const RgHoist = struct {
     min_off: i64 = 0, // or const_page << 12 when is_const
 };
 
+const IndexedPage = struct {
+    reg: u8 = 0,
+    size: u8 = 0,
+};
+
 /// This family's part of the module's emission state (`e.x.mem`):
 /// intra-member symbolic SSA TLB coalescing plan + loop-invariant hoist state.
 pub const Ext = struct {
@@ -86,6 +91,7 @@ pub const Ext = struct {
     // Region-wide loop-invariant hoist state (set once by beginRegion)
     rg_hoist: [n_hoist_slots]RgHoist = @splat(.{}),
     n_rg_hoist: u8 = 0,
+    indexed: [n_hoist_slots / 2]IndexedPage = @splat(.{}),
     rg_in_loop: u16 = 0, // bit m = member m is in a region CFG loop
     // The planners' scratch, here rather than on the kernel stack (the Emit
     // lives in the CPU, jitcore.zig `newEmit`).
@@ -240,6 +246,30 @@ fn isVLoad(h: H) bool {
     };
 }
 
+/// A zero limit disables the shortcut. Check the entire guest address,
+/// including its high bits, before narrowing to a memory32 address.
+fn indexedRead(e: *Emit, at: At, reg: u8, size: u64) void {
+    for (e.x.mem.indexed, 0..) |ip, i| {
+        if (ip.reg != reg or ip.size < size) continue;
+        const base = cm.l_hoist + @as(u32, @intCast(i * 2));
+        e.get(cm.l_va);
+        e.get(cm.l_br + @as(u32, @intCast(i)));
+        e.op(W.i64_sub);
+        e.get(base + 1);
+        e.op(W.i64_lt_u);
+        e.open(W.@"if", if (e.mem32) W.i32_t else W.i64_t);
+        e.get(cm.l_va);
+        e.get(base);
+        e.op(W.i64_add);
+        e.addr();
+        e.op(W.@"else");
+        e.tlbCheck(at.k, at.pc, jc.tlb_r_off, size);
+        e.close();
+        return;
+    }
+    e.tlbCheck(at.k, at.pc, jc.tlb_r_off, size);
+}
+
 /// Emit the address calculation and TLB check (or reuse a cached base local),
 /// leaving the host address operand on the stack. For pairs/Q, `base` is the
 /// local holding the host address (when `base == l_host`, caller must `keepHost`).
@@ -263,6 +293,8 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
                 } else {
                     vCheck(e, at, !is_reg and !wb and o.b == ops.zr, o.imm, size);
                 }
+            } else if (is_reg and tlb_off == jc.tlb_r_off and !p.is_write) {
+                indexedRead(e, at, o.b, size);
             } else {
                 e.tlbCheck(at.k, at.pc, tlb_off, size);
             }
@@ -901,6 +933,50 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         picked += 1;
     }
     e.x.mem.n_rg_hoist = @intCast(picked);
+    if (picked == 0 and rg.pc_words != 0) indexedPages(e, cpu, rg, region_use);
+}
+
+/// Switch handlers often read the same bytecode and jump tables. In a
+/// dense BR region with no other hoists or generic calls, probe the most
+/// used invariant bases once. Neither a miss nor a crossing can fault here.
+fn indexedPages(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: Use) void {
+    var count = [_]u16{0} ** 32;
+    var width_max = [_]u8{0} ** 32;
+    for (0..rg.n) |i| {
+        for (jit.ops(cpu, rg.block(i))) |op| {
+            if (jit.family(op.h) != .mem or isVLoad(op.h)) continue;
+            const mi = memDesc(op).?;
+            if (!mi.is_reg or mi.is_write or mi.base >= 32 or region_use.write & cm.xbit(mi.base) != 0) continue;
+            count[mi.base] += 1;
+            width_max[mi.base] = @max(width_max[mi.base], mi.size);
+        }
+    }
+    for (&e.x.mem.indexed, 0..) |*ip, i| {
+        const reg: u8 = @intCast(std.mem.indexOfMax(u16, &count));
+        if (count[reg] < rg.n) break;
+        count[reg] = 0;
+        ip.* = .{ .reg = reg, .size = width_max[reg] };
+        const base = cm.l_hoist + @as(u32, @intCast(i * 2));
+        cm.get(e, reg);
+        e.k64(~@as(u64, 4095));
+        e.op(W.i64_and);
+        e.tee(cm.l_br + @as(u32, @intCast(i)));
+        e.set(cm.l_va);
+        e.tlbEntry();
+        e.mem(W.i64_load, 3, jc.tlb_r_off + 8);
+        e.set(base);
+        e.k64(4097 - @as(u64, ip.size));
+        e.k64(0);
+        e.get(cm.l_e);
+        e.addr();
+        e.mem(W.i64_load, 3, jc.tlb_r_off);
+        e.get(cm.l_va);
+        e.k64(12);
+        e.op(W.i64_shr_u);
+        e.op(W.i64_eq);
+        e.op(W.select);
+        e.set(base + 1);
+    }
 }
 
 /// Self-loop preheader TLB hoisting: called right BEFORE `e.open(W.loop, W.void_t)`

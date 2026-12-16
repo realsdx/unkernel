@@ -31,7 +31,7 @@ const W = jc.W;
 //            from one op to the next)
 //   21..24   l_alu + 0..3: alu.zig's (lazy flags)
 //   25..28   l_hoist + 0..3: mem.zig's loop-invariant hoisted host pointers
-//   29..30   l_br + 0..1: branch.zig's
+//   29..30   l_br + 0..1: mem.zig's invariant table pages in dense BR regions
 //   31..36   l_mem + 0..5: mem.zig's (l_host + 5 cached base host pointers)
 //   37..68   X0..X30, SP (slot s: 37 + s)
 //   69       TPIDR_EL0

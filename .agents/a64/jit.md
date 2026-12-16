@@ -79,7 +79,8 @@ but SVC, UDF and unallocated space) are handed back without a call.
 i64 locals: 0..3 the parameters (x, cpu, irqp, jl), 4..7 the core's (next
 pc, result code, data address, TLB entry), 8..11 region state, 12 NZCV,
 13..20 `l_t` (scratch of one op, any family), 21..24 `l_alu`, 25..28
-`l_hoist` (mem.zig's hoisted host addresses), 29..30 `l_br`, 31..36
+`l_hoist` (hoisted addresses), 29..30 `l_br`
+(invariant table pages in dense BR regions), 31..36
 `l_mem` (`l_host` and 5 cached host bases; each family's own), 37..68
 X0..X30 and SP (slot
 s: 37 + s), 69 TPIDR_EL0, 70 `l_vtmp`, 71..78 `l_u` (vec.zig scratch).
@@ -256,9 +257,9 @@ NZCV exactly. A `generic` call leaves NZCV exact (`alu.exactNow`).
 
 ## Memory (`mem.zig`)
 
-Each op computes its address into `l_va` (literal: the absolute address in
-the op), then one `tlbCheck` over the whole access (a W pair 8 bytes, an X
-pair or Q 16, LDP/STP Q 32), then plain wasm loads and stores at the host
+An unoptimised op computes its address into `l_va` (literal: the absolute
+address in the op), then one `tlbCheck` over the whole access (a W pair
+8 bytes, an X pair or Q 16, LDP/STP Q 32), then plain wasm loads and stores at the host
 address (further elements by offset immediates; with SIMD Q forms are
 `v128.load`/`v128.store`). The host address is kept in `l_mem`, widened
 back to i64 on a memory32 kernel, where `tlbCheck` leaves an i32. Shared
@@ -304,7 +305,9 @@ call in it) are checked once outside the loop into `l_hoist`: before a
 self-loop's `loop` (`loopPreheader`, 128-byte span) and, in a v1
 region, on the first pass through a region loop (`beginRegion`, a bit
 in `l_g` per slot). A cluster or hoisted span that crosses a page end
-misses on every pass, also when each access alone would not.
+misses on every pass, also when each access alone would not. Dense BR
+regions can instead cache read translations for indexed tables, falling
+back to `tlbCheck` outside the probed page.
 
 ## Generic ops in compiled code (emit.zig, `generic`)
 

@@ -940,7 +940,12 @@ test "a64 jit branch: dense BR dispatch enters only exact, checked member PCs" {
     w[18] = encBr(16);
     p.load(&w, &.{});
     for (&p.m) |*m| {
+        _ = m.frame(); // adjacent virtual pages, nonadjacent frames
+        m.mapData(0x41000, 1);
+        m.at(0x40000)[0] = 42;
+        m.at(0x41000)[0] = 99;
         try m.cpu.probe(0x40000, .read);
+        try m.cpu.probe(0x41000, .read);
     }
     var regs: Regs = .{ .pc = 0x10000 };
     regs.x[1] = 3;
@@ -967,6 +972,11 @@ test "a64 jit branch: dense BR dispatch enters only exact, checked member PCs" {
         regs.x[20] = selector;
         for (1..42) |budget| _ = try p.go(regs, budget);
     }
+    for ([_]u64{ 0xffc, 0x1000, 0x2000, 0x1_0000_0000 }) |offset| {
+        regs.x[4] = offset;
+        _ = try p.go(regs, 31);
+    }
+    regs.x[4] = 0;
     regs.pc = 0x10030;
     // A hole, beyond the prefix, unaligned, and an i32 alias after /4.
     for ([_]u64{ 0x1000c, 0x1003c, 0x10001, 0x4_0001_0000 }) |pc| {

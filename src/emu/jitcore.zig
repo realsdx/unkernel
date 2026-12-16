@@ -1461,12 +1461,9 @@ pub fn Jit(comptime I: type) type {
                 e.brExit();
             }
 
-            /// Inline data-TLB lookup for an access of `size` bytes at the
-            /// address in local `I.l_va`: leaves the host address on the stack
-            /// (as a memory operand), or hands op k (at pc) back on a miss
-            /// (same test as Cpu.load/storeChk: tag == vpn of the last byte).
-            /// `tlb_off`: tlb_r_off or tlb_w_off.
-            pub fn tlbCheck(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
+            /// Address of the entry for l_va, relative to tlb_r_off or
+            /// tlb_w_off. Keep it in l_e for the second field.
+            pub fn tlbEntry(e: *Emit) void {
                 e.get(l_cpu);
                 e.get(I.l_va);
                 e.k64(8);
@@ -1476,6 +1473,15 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_add);
                 e.tee(I.l_e);
                 e.addr();
+            }
+
+            /// Inline data-TLB lookup for an access of `size` bytes at the
+            /// address in local `I.l_va`: leaves the host address on the stack
+            /// (as a memory operand), or hands op k (at pc) back on a miss
+            /// (same test as Cpu.load/storeChk: tag == vpn of the last byte).
+            /// `tlb_off`: tlb_r_off or tlb_w_off.
+            pub fn tlbCheck(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
+                e.tlbEntry();
                 e.mem(W.i64_load, 3, tlb_off); // tag
                 e.get(I.l_va);
                 if (size > 1) {
@@ -1504,15 +1510,7 @@ pub fn Jit(comptime I: type) type {
             pub fn tlbCheckSplit(e: *Emit, k: usize, pc: u64, size: u64) void {
                 std.debug.assert(size <= split_max);
                 if (!e.table or size < 2) return e.tlbCheck(k, pc, tlb_r_off, size);
-                e.get(l_cpu);
-                e.get(I.l_va);
-                e.k64(8);
-                e.op(W.i64_shr_u);
-                e.k64(dtlb_mask);
-                e.op(W.i64_and);
-                e.op(W.i64_add);
-                e.tee(I.l_e);
-                e.addr();
+                e.tlbEntry();
                 e.mem(W.i64_load, 3, tlb_r_off); // tag
                 e.get(I.l_va);
                 e.k64(size - 1);
