@@ -36,9 +36,14 @@ static int fib(int n)
 	return n < 2 ? n : fib(n - 1) + fib(n - 2);
 }
 
+#ifndef KBENCH_FP_N
+#define KBENCH_FP_N 96
+#endif
+
 static uint64_t bench_fp(int n)
 {
-	enum { N = 96 };
+	enum { N = KBENCH_FP_N };
+	_Static_assert(N >= 32, "the position update reads 32 rows");
 	static double A[N][N], B[N][N], C[N][N];
 	for (int i = 0; i < N; i++)
 		for (int j = 0; j < N; j++) {

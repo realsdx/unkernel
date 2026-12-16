@@ -3,6 +3,7 @@
 // zig build; node test/kwemu-chrome.mjs [--chrome PATH] [--baseline OLD_ZIG_OUT] [--reps 9]
 // --prefix DIR selects the candidate (default zig-out); --only mem,fp selects cases.
 // --streams runs a separate set of numeric, hashing and dependent-load loops.
+// --matrix rebuilds kbench fp at 512..1024-byte row strides (e.g. --only fp-128).
 // ZIG and WASM_OPT override the tools under vendor/toolchain or on PATH.
 // Same C sources and inputs, compiled directly to wasm32-wasi and as Linux
 // AArch64 ELFs. Time execution (including guest JIT), not loading the images.
@@ -17,7 +18,10 @@ const prefix = opt("prefix", "zig-out");
 const baseline = opt("baseline");
 const reps = Number(opt("reps", 9));
 const only = opt("only")?.split(",");
-const suite = flag("streams") ? ["sum", "dot", "norm", "axpy", "hash", "chase"].map(name => [name, "streams", name]) : [
+const widths = new Map([64, 72, 80, 88, 96, 104, 112, 120, 128].map(n => [`fp-${n}`, n]));
+if (flag("matrix") && flag("streams")) throw new Error("choose either --matrix or --streams");
+const suite = flag("matrix") ? [...widths.keys()].map(name => [name, "kbench", "fp"]) :
+  flag("streams") ? ["sum", "dot", "norm", "axpy", "hash", "chase"].map(name => [name, "streams", name]) : [
   ["sieve+fib", "bench", "2000000", "3", "27"],
   ...["mem", "fib", "fp", "sha", "interp"].map(name => [name, "kbench", name]),
 ];
@@ -35,13 +39,22 @@ function inputs(dir) {
     stripTypeScriptTypes(readFileSync(join("js", "core", `${name}.ts`), "utf8"))).toString("base64");
   const data = { jit: sdk("jit"), wasi: sdk("wasi"), guests: {}, harnesses: [] };
   const out = join(dir, "bench.wasm");
-  for (const name of new Set(cases.map(c => c[1]))) {
+  const zig = tool("ZIG", "zig", "zig");
+  for (const [label, name] of cases) {
+    const width = widths.get(label);
+    const key = width ? label : name;
+    if (data.guests[key]) continue;
     const src = join("test", "guest", name === "kbench" ? "" : "a64", `${name}.c`);
-    execFileSync(tool("ZIG", "zig", "zig"), ["cc", "-target", "wasm32-wasi", "-O3", "-std=gnu11",
-      "-fno-vectorize", "-fno-slp-vectorize", src, "-o", out]);
-    data.guests[name] = {
+    const flags = ["-O3", "-std=gnu11", "-fno-vectorize", "-fno-slp-vectorize"];
+    const elf = width ? join(dir, "kbench.elf") : join(prefix, "guest", "a64", `${name}.elf`);
+    if (width) {
+      flags.push(`-DKBENCH_FP_N=${width}`);
+      execFileSync(zig, ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", ...flags, src, "-o", elf]);
+    }
+    execFileSync(zig, ["cc", "-target", "wasm32-wasi", ...flags, src, "-o", out]);
+    data.guests[key] = {
       wasm: readFileSync(out, "base64"),
-      elf: readFileSync(join(prefix, "guest", "a64", `${name}.elf`), "base64"),
+      elf: readFileSync(elf, "base64"),
     };
   }
   for (const build of baseline ? [baseline, prefix] : [prefix]) {
@@ -110,12 +123,13 @@ async function measure(data, cases, reps) {
   const runs = [direct, ...modules.map(mod => (guest, args) => emulator(mod, guest, args))];
   const results = [];
   for (const [name, ...args] of cases) {
+    const guest = data.guests[name] ?? data.guests[args[0]];
     let output, count;
     const times = runs.map(() => []);
     for (let r = 0; r < reps + 2; r++) {
       for (let j = 0; j < runs.length; j++) {
         const i = (j + r) % runs.length;
-        const { ms, out, insns } = runs[i](data.guests[args[0]], args);
+        const { ms, out, insns } = runs[i](guest, args);
         output ??= out;
         count ??= insns;
         if (!out || out !== output || (insns && count !== insns) || !(ms > 0))
