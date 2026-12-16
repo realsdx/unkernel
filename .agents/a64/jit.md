@@ -397,8 +397,10 @@ is an exact cancellation). With FZ set, the result in range also needs
 operands that are not subnormal, and an exact zero calls the interpreter:
 checking its operands as well cost about 70 module bytes per op, enough
 that a region of glibc `sin` no longer grew within the 32 KiB emit
-buffer (np.sin on float64 5-7% slower, 2026-12-05). Other cases use the
-interpreter; with IXC clear it is a call as before (2026-12-01, i7-10700K,
+buffer (np.sin on float64 5-7% slower, 2026-12-05). With IXC and FZ clear,
+standalone loops can also take an in-range result when both the exact
+product and the addend are multiples of the result's ULP (`exactFma`).
+Other cases use the interpreter. Earlier measurements (2026-12-01, i7-10700K,
 a loop of 32 FMADDs: double 103 to 529 MIPS, single 226 to 442 with IXC
 set; IXC clear 27.1 against 27.5 and 30.9 against 31.0; kbench `fp` 309 to
 562). FCVTZS/FCVTZU and the other FCVT*[SU] do all of toFixed inline (NaN

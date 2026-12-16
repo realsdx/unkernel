@@ -116,6 +116,42 @@ test "a64 jit: fused multiply-add flushes subnormal inputs and sets IDC" {
     }
 }
 
+test "a64 jit: scalar FMA loops keep IXC exact and ignore the other lanes" {
+    inline for (.{ f32, f64 }) |F| {
+        const U = std.meta.Int(.unsigned, @bitSizeOf(F));
+        const half: F = if (F == f32) 0x1p-24 else 0x1p-53;
+        const fmadd: u32 = if (F == f32) 0x1f02_0020 else 0x1f42_0020; // d0 = d1 * d2 + d0 (or S)
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ fmadd, b(0x10004, 0x10000) });
+        const initial = m.regs;
+        for ([_][3]F{
+            .{ 0, 1.5, 0.25 },
+            .{ 1, half, 1 }, // half-ULP product
+            .{ half, 1, 1 }, // half-ULP addend
+            .{ -1, 1 + 2 * half, 1 - half },
+            .{ -0.0, 0.0, -1 },
+        }, 0..) |input, i| {
+            for ([_]u32{ 0, c.FPSR_IXC }) |fpsr| {
+                m.regs = initial;
+                m.regs.fpsr = fpsr;
+                for (input, 0..) |v, reg| m.regs.v[reg] = ~@as(u128, std.math.maxInt(U)) | @as(U, @bitCast(v));
+                const saved = m.regs;
+                try t.expectEqual(@as(u32, mach.EV_BUDGET), m.runRef(6));
+                const expected = m.regs;
+                m.regs = saved;
+                try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(6));
+                try t.expectEqual(expected.v, m.regs.v);
+                try t.expectEqual(expected.fpsr, m.regs.fpsr);
+                if (i == 0 and jc.enabled and jc.fma_ok and kwemu.stats_on) {
+                    const words = &m.cpu.priv.stats.jit.gen_words;
+                    for (0..kwemu.gen_words_n) |entry| try t.expectEqual(@as(u64, 0), words[3 * entry + 2]);
+                }
+            }
+        }
+    }
+}
+
 test "a64 jit: double FMLA and FMLS fuse with IXC set without host FMA" {
     // Cancellation leaves an in-range, non-power-of-two product error.
     // Separate multiply and add rounds that error away.

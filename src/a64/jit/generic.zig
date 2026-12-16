@@ -1435,6 +1435,54 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
     e.close();
 }
 
+fn biasedExponent(e: *Emit, l: u32, dbl: bool) void {
+    e.get(l);
+    e.k64(if (dbl) 52 else 23);
+    e.op(W.i64_shr_u);
+    e.k64(if (dbl) 0x7ff else 0xff);
+    e.op(W.i64_and);
+}
+
+/// A lower bound on the exponent of the operand's least significant
+/// nonzero bit, biased by bias + fraction bits. Include the hidden bit to
+/// cap ctz; exponent zero underestimates a subnormal by one. Zero is a
+/// multiple of every unit we need.
+fn lowBit(e: *Emit, reg: u8, dbl: bool) void {
+    const l = srcLocal(e, vlo(reg), cm.l_t + 4);
+    const fraction: u6 = if (dbl) 52 else 23;
+    e.k64(4096); // above the largest threshold, 2046 + 1075
+    biasedExponent(e, l, dbl);
+    e.get(l);
+    e.k64(@as(u64, 1) << fraction);
+    e.op(W.i64_or);
+    e.op(W.i64_ctz);
+    e.op(W.i64_add);
+    isZero(e, l, dbl);
+    e.op(W.select);
+}
+
+/// If both product and addend are multiples of one ULP of the rounded
+/// normal result, so is their sum: it cannot have been rounded. This
+/// sufficient test avoids the FP helper in exact dot products with IXC
+/// clear. Keep the extra code out of space-limited regions.
+fn exactFma(e: *Emit, result: u32, f: Fast) void {
+    const dbl = f.h == 1;
+    const unit = cm.l_t + 2;
+    biasedExponent(e, result, dbl);
+    e.set(unit);
+    lowBit(e, f.n, dbl);
+    lowBit(e, f.m, dbl);
+    e.op(W.i64_add);
+    e.get(unit);
+    e.k64(if (dbl) 1075 else 150);
+    e.op(W.i64_add);
+    e.op(W.i64_ge_u);
+    lowBit(e, f.a, dbl);
+    e.get(unit);
+    e.op(W.i64_ge_u);
+    e.op(W.i32_and);
+}
+
 /// FMADD, FMSUB, FNMADD, FNMSUB where the host's relaxed multiply-adds are
 /// fused (jitcore.zig cap_fma): lane 0 of f64x2/f32x4 relaxed_madd (FMADD,
 /// FNMSUB) or relaxed_nmadd (FMSUB, FNMADD) of Vn, Vm and Va (negated for
@@ -1451,17 +1499,11 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
 /// flag), with any FPSR and FPCR.FZ clear (one mask test: checking the
 /// operands for denormals under FZ here cost about 70 module bytes per op,
 /// and module bytes decide how far a region grows within the emit buffer).
-/// Anything else calls the interpreter: with FPSR.IXC
-/// clear inexactness would need the FMA's error (ErrFma, about 20 more
-/// ops), and the state is brief (IXC is sticky). The operands are looked
-/// at only for a zero result (extracting them for every cold pass cost
-/// the IXC-clear case about 3%). Locals: t0 the result, t1 "an exact
-/// zero", t4..t6 the operands on the cold path.
-fn fmaFused(e: *Emit, f: Fast, at: At) void {
+/// Standalone loops also test for an exact normal result (exactFma).
+/// Anything else calls the interpreter. Locals: t0 the result, t4..t6
+/// the operands on the cold path.
+fn fusedResult(e: *Emit, f: Fast) void {
     const dbl = f.h == 1;
-    const t0 = cm.l_t;
-    const t1 = cm.l_t + 1;
-    const t7 = cm.l_t + 7;
     const neg_a = (f.op & 2) != 0;
     const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
     cm.getV(e, f.n);
@@ -1471,6 +1513,13 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     e.vop(if (dbl)
         (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
     else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
+}
+
+fn fmaFused(e: *Emit, f: Fast, at: At) void {
+    const dbl = f.h == 1;
+    const t0 = cm.l_t;
+    const t7 = cm.l_t + 7;
+    fusedResult(e, f);
     if (dbl) {
         e.tee(cm.l_q);
         e.vlane(cm.S.i64x2_extract_lane, 0);
@@ -1493,11 +1542,8 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
         cm.setScalar(e, vlo(f.d));
     }
     e.op(W.@"else");
-    // t1 = "an exact zero", the operands looked at only for a zero result
-    e.k64(0);
-    e.set(t1);
     isZero(e, t0, dbl);
-    e.open(W.@"if", W.void_t);
+    e.open(W.@"if", W.i32_t);
     const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
     const lm = srcLocal(e, vlo(f.m), cm.l_t + 5);
     const la = srcLocal(e, vlo(f.a), cm.l_t + 6);
@@ -1511,17 +1557,19 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     // and never rounds to zero, so a zero result is the exact one.
     fineProduct(e, ln, lm, dbl);
     e.op(W.i32_or);
+    e.op(W.@"else");
+    if (at.self_loop and e.rg == null) {
+        inRange(e, t0, dbl);
+        exactFma(e, t0, f);
+        e.op(W.i32_and);
+    } else e.k32(0);
+    e.close();
     // FPCR allows the fast path and FZ is clear.
     e.get(t7);
     e.k64(@as(u32, @bitCast(fpcr_fast_mask)) | c.FPCR_FZ);
     e.op(W.i64_and);
     e.op(W.i64_eqz);
     e.op(W.i32_and);
-    e.op(W.i64_ext_u);
-    e.set(t1);
-    e.close();
-    e.get(t1);
-    e.op(W.i32_wrap);
     e.open(W.@"if", W.void_t);
     e.get(t0);
     cm.setScalar(e, vlo(f.d));
@@ -1915,14 +1963,9 @@ fn ixcSet(e: *Emit, l: u32) void {
 /// 1075) >= 2^-1074); a denormal or zero factor counts as exponent 0, less
 /// than its own, so the test is conservative.
 fn fineProduct(e: *Emit, la: u32, lb: u32, dbl: bool) void {
-    for ([_]u32{ la, lb }, 0..) |l, i| {
-        e.get(l);
-        e.k64(if (dbl) 52 else 23);
-        e.op(W.i64_shr_u);
-        e.k64(if (dbl) 0x7ff else 0xff);
-        e.op(W.i64_and);
-        if (i == 1) e.op(W.i64_add);
-    }
+    biasedExponent(e, la, dbl);
+    biasedExponent(e, lb, dbl);
+    e.op(W.i64_add);
     e.k64(if (dbl) 1076 else 151);
     e.op(W.i64_ge_u);
 }
