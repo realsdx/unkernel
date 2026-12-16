@@ -826,6 +826,57 @@ test "a64 jit branch: the budget ends at every position of compiled loops" {
     }
 }
 
+test "a64 jit branch: flags from different comparisons survive indirect region hops" {
+    var p = try Pair.init();
+    defer p.deinit();
+    var regs = br_loop.regs;
+    regs.nzcv = 0x9000_0000;
+    regs.x[0] = 2;
+    // CMP W0,#2; BR X20. CMP X0,#3; BR X21. Stop at either checked entry.
+    p.load(&(.{ 0x7100_081f, encBr(20) } ++ [_]u32{svc} ** 62 ++ .{ 0xf100_0c1f, encBr(21) }), &.{});
+    _ = try p.go(regs, 5000);
+    if (jc.enabled) try tt.expect(regionFormed(&p.m[0]));
+    for (1..17) |budget| _ = try p.go(regs, budget);
+}
+
+test "a64 jit branch: incoming Z and mixed arithmetic flags at member stops and faults" {
+    var p = try Pair.init();
+    defer p.deinit();
+    p.load(&.{
+        0x9a84_006a, // csel x10, x3, x4, eq
+        0x3100_0400, // adds w0, w0, #1
+        encBr(20),
+        svc,
+        0xf940_02e6, // ldr x6, [x23] before replacing ADDS's flags
+        0x9a84_106b, // csel x11, x3, x4, ne
+        0xea02_005f, // tst x2, x2
+        encBr(21),
+        encBcond(0, 0x10020, 0x10030),
+        0xf100_043f, // cmp x1, #1
+        encBr(22),
+    }, &.{});
+    for (0..3) |i| _ = try p.m[0].cpu.lookupIn(tier.Blocks, 0x10000 + i * 16);
+    var regs: Regs = .{ .pc = 0x10000 };
+    regs.x[1] = 1 << 63;
+    regs.x[3] = 3;
+    regs.x[4] = 4;
+    regs.x[20] = 0x10010;
+    regs.x[21] = 0x10020;
+    regs.x[22] = 0x10000;
+    for ([_]u64{ 0x7fff_ffff, 0xffff_ffff }) |a| {
+        regs.x[0] = a;
+        regs.nzcv = if (a == 0x7fff_ffff) 0x4000_0000 else 0;
+        regs.x[23] = 0x40000;
+        for ([_]u64{ 0, 1 << 63 }) |v| {
+            regs.x[2] = v;
+            for (1..24) |budget| _ = try p.go(regs, budget);
+        }
+        regs.x[23] = 0x50000;
+        try tt.expectEqual(@as(u32, mach.EV_FAULT), try p.go(regs, 100));
+    }
+    if (jc.enabled) try tt.expect(regionFormed(&p.m[0]));
+}
+
 test "a64 jit branch: close an inner loop at its decision or a followed jump's fall-through" {
     var p = try Pair.init();
     defer p.deinit();

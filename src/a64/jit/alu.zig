@@ -9,13 +9,12 @@
 //!
 //! NZCV (owned here; consumed by branch.zig, csel, ccmp, adc). The contract
 //! the other files rely on:
-//!  - common.zig's l_nzcv holds NZCV in bits 31..28 (as regs.nzcv) on every
-//!    path that leaves straight-line code: the core calls `sync` before each
-//!    exit, member transfer and self-loop back edge, and the epilogue stores
-//!    l_nzcv to regs.nzcv when any op of the module has flags_write. So
-//!    every exit and hand-back leaves regs.nzcv exact (an event, the next
-//!    block or the interpreter may read it).
-//!  - `beginMember` starts each block / member with nothing known but
+//!  - The core calls `sync` before each exit, member transfer and self-loop
+//!    back edge to pack NZCV into l_nzcv (bits 31..28). When all producers
+//!    use lazy operands and members need at most the incoming Z flag,
+//!    packing can wait for the common epilogue (`packAtExit`). Every exit and
+//!    hand-back leaves regs.nzcv exact.
+//!  - Otherwise `beginMember` starts each member with nothing known but
 //!    l_nzcv (a member is entered from other members and from `run`).
 //!  - A consumer asks `cond(e, mask)` for a condition (`ops.condMask`: bit i
 //!    = the condition holds for NZCV = i); anything that needs the whole
@@ -68,11 +67,11 @@ pub const kinds = [_]ops.H{
     .addsubs_r, .add_rr, .adds_rr, .logic_r, .logic_ror, .ands_r, .csel,    .ccmp,   .adc,
 };
 
-// The lazy-flag locals (common.zig: l_alu + 0..7).
+// The lazy-flag locals (common.zig: l_alu + 0..3).
 const l_fa = cm.l_alu; // A
 const l_fb = cm.l_alu + 1; // B (when not a constant)
 const l_fr = cm.l_alu + 2; // R
-const l_fc = cm.l_alu + 3; // CCMP/CCMN: its condition held (0 / 1)
+const l_fc = cm.l_alu + 3; // CCMP/CCMN: its condition held; packAtExit: a producer ran
 
 /// What the flags are, as far as the emitter knows.
 pub const Kind = enum(u8) {
@@ -193,9 +192,17 @@ pub const LazyState = struct {
     synced: bool = true,
 };
 
+const ExitRecipe = struct {
+    kind: Kind = .exact,
+    mixed: bool = false,
+    incoming_z: bool = false,
+};
+
 /// Region-wide NZCV liveness state (computed once in `beginRegion`, preserved
 /// across `beginMember` calls).
 pub const RgExt = struct {
+    /// A common flag recipe for the whole function (.exact: none).
+    exit: ExitRecipe = .{},
     /// Bit t = 1 iff member t is `head_dead` and has exactly one incoming
     /// branch site in the region, from a strictly earlier member `src < t`
     /// (with no indirect jumps or generic calls in the region).
@@ -222,11 +229,71 @@ pub fn restoreState(e: *Emit, s: LazyState) void {
     e.x.alu.synced = s.synced;
 }
 
-/// Region-wide analysis of `single_dead` targets (v1 regions only).
+/// A memory op before CMP may fault but doesn't consume NZCV. Even an
+/// incoming EQ/NE only needs R, common to every lazy producer.
+/// Reject interpreter calls (arbitrary effects), CCMP (needs l_fc) and
+/// producers that write architectural flags directly.
+fn exitRecipe(e: *Emit, o: []const Op, prior: ExitRecipe) ?ExitRecipe {
+    var recipe = prior;
+    var written = false;
+    for (o) |op| {
+        const u = switch (jit.family(op.h)) {
+            .mem, .bits => continue,
+            .none => if (gen.decode(op.aux())) |f| gen.usage(f) else if (jit.mem.isGenericCall(e, op)) return null else continue,
+            else => jit.usage(op),
+        };
+        if (u.flags_read and !written) {
+            const mask: u16 = switch (op.h) {
+                .bcond, .bcond_x => @as(u16, op.d) | (@as(u16, op.e) << 8),
+                .csel => @truncate(op.imm),
+                else => return null,
+            };
+            if (mask != cond_masks[0] and mask != cond_masks[1]) return null;
+            recipe.incoming_z = true;
+        }
+        if (!u.flags_write) continue;
+        const next: Kind = switch (op.h) {
+            .adds_i => if (op.e != 0) .sub else .add,
+            .addsubs_r, .adds_rr => if (op.g & 1 != 0) .sub else .add,
+            .ands_i, .ands_r => .logic,
+            else => return null,
+        };
+        if (recipe.kind != .exact and recipe.kind != next) recipe.mixed = true;
+        recipe.kind = next;
+        written = true;
+    }
+    return recipe;
+}
+
+fn startRecipe(e: *Emit, recipe: ExitRecipe) void {
+    e.x.alu_rg.exit = recipe;
+    if (recipe.incoming_z and recipe.kind != .exact) {
+        // Seed R from incoming Z for the first pass; thereafter every
+        // producer updates R, even in another member of the region.
+        e.get(cm.l_nzcv);
+        e.k64(1 << 30);
+        e.op(W.i64_and);
+        e.op(W.i64_eqz);
+        e.op(W.i64_ext_u);
+        e.set(l_fr);
+    }
+}
+
+/// Region-wide analysis of the exit recipe and `single_dead` targets (v1 only).
 pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
     e.x.alu_rg = .{};
     if (e.v2 or rg.n < 2 or rg.n > jc.max_members) return;
     const n = rg.n;
+
+    var recipe: ExitRecipe = .{};
+    for (0..n) |m| {
+        recipe = exitRecipe(e, jit.ops(cpu, rg.block(m)), recipe) orelse break;
+    } else {
+        if (recipe.kind != .exact) {
+            startRecipe(e, recipe);
+            return;
+        }
+    }
 
     var head_dead: [jc.max_members]bool = @splat(false);
     var sites: [jc.max_members]u8 = @splat(0);
@@ -389,18 +456,65 @@ fn isDead(e: *Emit, at: At) bool {
     return at.k < 64 and e.x.alu.dead & (@as(u64, 1) << @intCast(at.k)) != 0;
 }
 
-/// A live producer set the lazy state: materialise NZCV at once when its
-/// flags reach the member's end (every way out would need them), unless the
-/// block is compiled as its own loop (whose back edge may skip them,
-/// `head_dead`). A self-loop that is a region's guest materialises them as
-/// every member does: with lazy flags there, the A64 block fuzz found a stale
-/// NZCV written back (seed 12899, KWEMU_JIT_SIMD=0).
+pub fn loopPreheader(e: *Emit, o: []const Op) void {
+    const x = &e.x.alu;
+    if (e.rg != null or x.head_dead or x.last == 0) return;
+    startRecipe(e, exitRecipe(e, o, .{}) orelse return);
+}
+
+/// l_fc starts at zero: a hand-back or stop before the first producer
+/// must keep the incoming l_nzcv, not the zero-initialised lazy operands.
+pub fn packAtExit(e: *Emit) void {
+    const kind = e.x.alu_rg.exit.kind;
+    if (kind == .exact) return;
+    e.get(l_fc);
+    e.op(W.i32_wrap);
+    e.open(W.@"if", W.void_t);
+    e.site = 0;
+    if (e.x.alu_rg.exit.mixed) {
+        // Keep the last writer's kind in l_fc across hops.
+        inline for (.{ Kind.sub, Kind.add }) |k| {
+            e.get(l_fc);
+            e.k64(@intFromEnum(k));
+            e.op(W.i64_eq);
+            e.open(W.@"if", W.i64_t);
+            e.x.alu = .{ .kind = k };
+            materialise(e);
+            e.op(W.@"else");
+        }
+        e.x.alu = .{ .kind = .logic };
+        materialise(e);
+        e.close();
+        e.close();
+    } else {
+        e.x.alu = .{ .kind = kind };
+        materialise(e);
+    }
+    e.set(cm.l_nzcv);
+    e.close();
+}
+
+/// Outside `packAtExit`, materialise NZCV when the flags reach a member's
+/// end (every way out would need them), except in a standalone loop whose
+/// back edge may skip them (`head_dead`).
 fn produced(e: *Emit, at: At, kind: Kind, bk: ?u64, ccmp: bool, def: u4) void {
     e.x.alu.kind = kind;
     e.x.alu.bk = bk;
     e.x.alu.ccmp = ccmp;
     e.x.alu.def = def;
     e.x.alu.synced = kind == .exact;
+    const exit = e.x.alu_rg.exit;
+    if (exit.kind != .exact) {
+        std.debug.assert((exit.mixed or exit.kind == kind) and !ccmp);
+        // Different producers may have different immediate operands.
+        if (bk) |b| {
+            e.k64(b);
+            e.set(l_fb);
+        }
+        e.k64(if (exit.mixed) @intFromEnum(kind) else 1);
+        e.set(l_fc);
+        return;
+    }
     const last = at.k < 64 and e.x.alu.last & (@as(u64, 1) << @intCast(at.k)) != 0;
     if (last and (!at.self_loop or e.rg != null) and !e.x.alu.synced) {
         e.site = 3;
@@ -419,7 +533,7 @@ pub fn exactNow(e: *Emit) void {
 }
 
 pub fn sync(e: *Emit) void {
-    if (e.x.alu.synced) return;
+    if (e.x.alu.synced or e.x.alu_rg.exit.kind != .exact) return;
     materialise(e);
     e.set(cm.l_nzcv);
 }
@@ -619,7 +733,13 @@ pub fn cond(e: *Emit, mask: u16) void {
         // Not a condition code's mask: test it against the whole word.
         return testMask(e, mask, false);
     };
-    if (x.kind == .exact) return testMask(e, mask, true);
+    if (x.kind == .exact) {
+        if (e.x.alu_rg.exit.incoming_z and e.x.alu_rg.exit.kind != .exact) {
+            std.debug.assert(c < 2);
+            return zero(e, c == 1);
+        }
+        return testMask(e, mask, true);
+    }
     inner(e, c);
     if (x.ccmp) {
         e.k32(@intCast((mask >> x.def) & 1));

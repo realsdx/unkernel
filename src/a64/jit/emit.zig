@@ -328,6 +328,7 @@ pub fn syncToMember(e: *Emit, t: usize) void {
 
 pub fn loopPreheader(e: *Emit, b: *const Block, o: []const Op) void {
     mem.loopPreheader(e, b, o);
+    alu.loopPreheader(e, o);
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
@@ -483,6 +484,7 @@ pub fn prologue(e: *Emit, use: Use) void {
 }
 
 pub fn epilogue(e: *Emit, use: Use) void {
+    alu.packAtExit(e);
     for (0..32) |s| {
         if (use.write & (@as(u32, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, @intCast(s), cm.local(@intCast(s)));
     }

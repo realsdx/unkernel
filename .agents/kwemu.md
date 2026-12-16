@@ -299,8 +299,9 @@ region left from.
 - **Register file.** The prologue loads the union of the registers any
   member uses (the ISA's `blockUse`), the single epilogue writes back the
   union of those written. ISA state kept as emit-time knowledge (A64:
-  lazy NZCV) is made architectural before every branch that leaves
-  straight-line code (`sync`).
+  lazy NZCV) is normally made architectural before every branch that
+  leaves straight-line code (`sync`). A common representation across
+  members can defer that work to the epilogue (`packAtExit`).
 - **Invalidation.** A re-decoded member loses only its own home state
   (`dropMember`); its copies elsewhere fail the op check from then on. A
   region is freed when its last home member goes, when the clock evicts

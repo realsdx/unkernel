@@ -205,18 +205,23 @@ the first.
 
 ## NZCV: the contract between alu.zig and its consumers
 
-- `cm.l_nzcv` holds NZCV in bits 31..28 on every path that leaves
-  straight-line code: the core calls `sync(e)` (each family's) before
-  every exit, member transfer and self-loop back edge, and the epilogue
-  stores l_nzcv when any op has `flags_write`. Every exit and hand-back
-  thus leaves regs.nzcv exact.
+- The core calls `sync(e)` before every exit, member transfer and self-loop
+  back edge. Normally it packs NZCV in bits 31..28 of `cm.l_nzcv`. The
+  epilogue stores l_nzcv when any op has `flags_write`, so every exit and
+  hand-back leaves regs.nzcv exact.
 - A consumer asks `alu.cond(e, mask)` (pushes an i32: the condition holds)
   or `alu.nzcv(e)` (the whole word as i64), never l_nzcv itself. Both push
   an expression and change no state and no local but their own, so they
   may be called on any path, also while the caller holds values in `l_t`.
 - `sync` emits code only for the path it is called on and must not change
   the emit-time state of the path that continues.
-- `alu.beginMember` starts every block and member with nothing known but
+- In a standalone loop or v1 region with only add, subtract and logical
+  producers, no generic calls and at most EQ/NE reads of incoming flags,
+  `packAtExit` can pack just once in the epilogue. `l_alu + 3` is zero
+  until the first producer runs: an earlier fault keeps the incoming
+  flags. It tags the last kind when kinds differ. Incoming EQ/NE tests
+  use R, seeded from Z.
+- Otherwise `alu.beginMember` starts each member with nothing known but
   l_nzcv. In a v1 region, a member that writes NZCV before reading it
   (`head_dead`) and has exactly one incoming site, from an earlier
   member, is `single_dead`: that site leaves the flags lazy, and the
@@ -237,10 +242,11 @@ CCMP/CCMN add their condition in `l_alu + 3` and their default NZCV.
 `cond` computes from that: CMP + B.cond or CSEL is one i64 compare (EQ
 `a == b`, HS `ge_u`, GT `gt_s`, ...), MI/PL the sign of R, VS/VC and the
 signed conditions after CMN from the overflow term, a CCMP chain a
-`select`; ADC's carry is `cond(HS)`. NZCV is packed into l_nzcv (about 20
-wasm ops) only by `sync` on the path that leaves, or once right after a
-producer whose flags reach the end of its member (the "eager" site; not in
-a self-loop block, whose back edge may skip it). A backward scan in
+`select`; ADC's carry is `cond(HS)`. Outside `packAtExit`, NZCV is packed
+into l_nzcv (about 20 wasm ops) by `sync` on the path that leaves, or
+right after a producer whose flags reach the end of its member (the
+"eager" site; not in a self-loop block, whose back edge may skip it).
+A backward scan in
 `beginMember` marks producers whose flags are overwritten before any read
 and before anything that can leave (an op of another family counts as
 both): they emit only their register result, or nothing. ADCS/SBCS pack

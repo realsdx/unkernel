@@ -399,6 +399,28 @@ test "a64 jit: a compiled self-loop retires exactly its budget" {
     }
 }
 
+test "a64 jit: a fault before a loop's flag producer sees the last completed pass" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 1);
+    m.code(0x10000, &.{
+        0xf840_8420, // ldr x0, [x1], #8
+        0xf100_0442, // subs x2, x2, #1
+        b(0x10008, 0x10000),
+    });
+    try m.cpu.probe(0x20000, .read);
+    for ([_]u32{ 0x1000_0000, 0x2000_0000, 0x6000_0000, 0x8000_0000 }, 0..) |flags, passes| {
+        m.regs = .{ .pc = 0x10000, .nzcv = 0x1000_0000 };
+        m.regs.x[1] = 0x21000 - 8 * passes;
+        m.regs.x[2] = 2;
+        const before = m.cpu.icount;
+        try t.expectEqual(@as(u32, mach.EV_FAULT), m.run(100));
+        try t.expectEqual(3 * passes, m.cpu.icount - before);
+        try t.expectEqual(@as(u64, 0x10000), m.regs.pc);
+        try t.expectEqual(flags, m.regs.nzcv);
+    }
+}
+
 test "a64 jit: a compiled self-loop polls *irq_pending at its back edge" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator);
