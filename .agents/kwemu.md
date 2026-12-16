@@ -258,8 +258,9 @@ a region left from.
   as a member, and loops over big arrays hand back on every data-TLB
   miss, cheap only for a small module); it joins other regions only as a
   guest (growth along exits), where its back edge branches to its own
-  member's `loop` (`backEdge`). A region cut to fit the buffer is closed,
-  and so is a full one.
+  member's `loop` (`backEdge`). Loops with a specialised standalone body
+  (`page_specialised`) do not join as guests. A region cut to fit the
+  buffer is closed, and so is a full one.
 - **Growth along exits** (`noteExit`/`noteHot`). After compiled code
   leaves an open region (not a hand-back), `run` checks the block it
   looks up next. If it is compiled in another region (on any page, the

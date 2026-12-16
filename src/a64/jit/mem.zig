@@ -48,6 +48,7 @@ pub const kinds = [_]ops.H{
 };
 
 const max_plan_ops = 64;
+const max_batch_ops = 12;
 const max_clusters = 16;
 const n_cache_slots = cm.n_mem - 1; // l_mem + 1 .. l_mem + 5
 const n_hoist_slots = cm.n_hoist; // l_hoist + 0 .. l_hoist + 3
@@ -86,6 +87,8 @@ const IndexedPage = struct {
 pub const Ext = struct {
     // Per-member state (reset on every beginMember)
     plan: [max_plan_ops]Plan = @splat(.{}),
+    // Instructions preceding this unrolled pass, not yet charged to jl.
+    batch_charge: ?u8 = null,
     head_lo: [max_clusters]i64 = @splat(0),
     head_span: [max_clusters]u16 = @splat(0),
     // Region-wide loop-invariant hoist state (set once by beginRegion)
@@ -285,6 +288,10 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
                 if (p.mode == .stream_reg) cm.get(e, @intCast(p.delta)) else e.k64(p.delta);
                 e.op(W.i64_add);
                 e.tee(cursor);
+                if (e.x.mem.batch_charge != null) {
+                    e.addr();
+                    return .{ .off = 0, .base = cursor };
+                }
                 e.get(cursor + 1);
                 e.op(W.i64_ge_u);
                 e.open(W.@"if", W.void_t);
@@ -1261,6 +1268,188 @@ fn planStreams(e: *Emit, o: []const Op, syms: *const [32]SymVal, first: usize, l
         if (!mi.is_write) p.is_write = pairStore(e, o, k, mi, p.slot);
         slot += 2;
     }
+}
+
+/// A strip of iterations in which the terminating branch stays taken:
+/// a SUBS countdown or an increasing X index below a fixed bound.
+const Bound = struct {
+    cmp: Op,
+    passes: u8,
+    advance: u64 = 0,
+    stride: ?u8 = null,
+
+    fn check(self: Bound, e: *Emit) void {
+        const cmp = self.cmp;
+        if (cmp.h == .adds_i and cmp.f != 0) {
+            cm.get(e, cmp.b);
+            e.k64(self.advance);
+            e.op(W.i64_le_u);
+        } else if (cmp.h == .adds_i and self.stride == null) {
+            cm.get(e, cmp.b);
+            e.k64(~cmp.imm - self.advance);
+            e.op(W.i64_ge_u);
+        } else {
+            // Require index < end and end - index > advance. This proves
+            // no wrap and all NE/LO/LS tests, even for a non-unit stride.
+            if (cmp.h == .adds_i) e.k64(~cmp.imm) else cm.get(e, cmp.c);
+            e.tee(cm.l_t);
+            cm.get(e, cmp.b);
+            e.op(W.i64_le_u);
+            e.ops(&.{ W.br_if, 0 });
+            e.get(cm.l_t);
+            cm.get(e, cmp.b);
+            e.op(W.i64_sub);
+            if (self.stride) |r| {
+                cm.get(e, r);
+                e.k64(4096);
+                e.op(W.i64_ge_u);
+                e.ops(&.{ W.br_if, 0 });
+                cm.get(e, r);
+                e.k64(self.passes);
+                e.op(W.i64_mul);
+            } else e.k64(self.advance);
+            e.op(W.i64_le_u);
+        }
+        e.ops(&.{ W.br_if, 0 });
+    }
+};
+
+fn batchBound(e: *Emit, o: []const Op) ?Bound {
+    if (o.len < 3 or o.len > max_batch_ops) return null;
+    const term = o[o.len - 1];
+    if (term.h != .bcond) return null;
+    const mask = @as(u16, term.d) | (@as(u16, term.e) << 8);
+    if (mask != ops.condMask(1) and mask != ops.condMask(3) and mask != ops.condMask(9)) return null;
+    var stream = false;
+    var passes: u8 = if (o.len > 8) 4 else 8;
+    var side = false;
+    var flags: ?Op = null;
+    var written: u32 = 0;
+    for (o[0 .. o.len - 1], 0..) |op, k| {
+        switch (jit.family(op.h)) {
+            .mem => switch (e.x.mem.plan[k].mode) {
+                .stream, .stream_reg => {
+                    stream = true;
+                    const p = e.x.mem.plan[k];
+                    if (p.mode == .stream and p.delta > 64) passes = 4;
+                },
+                .hoist_use => {},
+                else => return null,
+            },
+            .alu, .bits => {},
+            .none => return null,
+            .branch => {
+                if (side or !ops.isSide(op.h) or (op.h == .bcond_x and flags == null)) return null;
+                side = true;
+                flags = null;
+                continue;
+            },
+        }
+        const u = jit.usage(op);
+        if (u.flags_read) return null;
+        if (flags) |cmp| {
+            if (u.flags_write or u.write & cm.xbit(cmp.b) != 0) return null;
+        } else if (u.flags_write) {
+            if (op.h == .adds_i and op.e == 1 and op.d == 0) {
+                if (op.f != 0 and (mask != ops.condMask(1) or op.a != op.b or written & cm.xbit(op.b) != 0)) return null;
+            } else if (op.h != .adds_rr or op.g & ~@as(u8, 8) != 1) return null;
+            flags = op;
+        }
+        written |= u.write;
+    }
+    if (!stream) return null;
+    const cmp = flags orelse return null;
+    var bound = Bound{ .cmp = cmp, .passes = passes };
+    if (cmp.h == .adds_i and cmp.f != 0) {
+        bound.advance = passes * ~cmp.imm;
+        return bound;
+    }
+    if (cmp.h == .adds_rr and (cmp.g != 1 or written & cm.xbit(cmp.c) != 0)) return null;
+    if (increment(&e.x.mem.tmp.pre.syms, cmp.b, 0)) |delta| {
+        if (delta <= 0) return null;
+        bound.advance = passes * @as(u64, @intCast(delta));
+        if (cmp.h == .adds_i and ~cmp.imm <= bound.advance) return null;
+    } else bound.stride = registerStep(o, cmp.b, written) orelse return null;
+    return bound;
+}
+
+fn charge(e: *Emit, n: u64) void {
+    if (n == 0) return;
+    e.get(jc.l_jl);
+    e.k64(n);
+    e.op(W.i64_sub);
+    e.set(jc.l_jl);
+}
+
+/// Keep every guest operation and back-edge poll, sharing the page,
+/// budget and trip checks. Entry, page changes and tails run normally.
+pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
+    const bound = batchBound(e, o) orelse return;
+    e.specialised = true;
+    const batch = bound.passes;
+    const body = o[0 .. o.len - 1];
+    const n: u64 = b.ninsn;
+    e.open(W.block, W.void_t); // ordinary pass
+    e.get(jc.l_jl);
+    e.k64(n * batch);
+    e.op(W.i64_lt_u);
+    e.ops(&.{ W.br_if, 0 });
+    bound.check(e);
+    // Live cursors advance by small, nonnegative strides. Testing the
+    // final cursor covers every intermediate one; expired limits fail too.
+    for (e.x.mem.plan[0..body.len]) |p| {
+        if (p.mode != .stream and p.mode != .stream_reg) continue;
+        const cursor = cm.l_hoist + @as(u32, p.slot);
+        e.get(cursor);
+        if (p.mode == .stream_reg) {
+            cm.get(e, @intCast(p.delta));
+            e.k64(batch);
+            e.op(W.i64_mul);
+        } else e.k64(@as(u64, p.delta) * batch);
+        e.op(W.i64_add);
+        e.get(cursor + 1);
+        e.op(W.i64_ge_u);
+        e.ops(&.{ W.br_if, 0 });
+    }
+
+    const saved = jit.alu.saveState(e);
+    e.open(W.block, W.void_t); // poll stop
+    for (0..batch) |pass| {
+        e.x.mem.batch_charge = @intCast(n * pass);
+        for (body, 0..) |op, k| {
+            const at: At = .{ .k = k, .pc = b.pc +% (4 * k), .b = b, .self_loop = true };
+            switch (jit.family(op.h)) {
+                .mem => emit(e, op, at),
+                .alu => jit.alu.emit(e, op, at),
+                .bits => jit.bits.emit(e, op, at),
+                .none => unreachable,
+                .branch => {
+                    jit.branch.taken(e, op);
+                    e.open(W.@"if", W.void_t);
+                    charge(e, n * pass);
+                    e.exit(op.imm, jc.code_side + k);
+                    e.brExit();
+                    e.close();
+                },
+            }
+        }
+        jit.poll(e);
+        e.open(W.@"if", W.void_t);
+        charge(e, n * pass); // the first pass was already charged
+        e.ops(&.{ W.br, 1 });
+        e.close();
+    }
+    charge(e, n * batch);
+    jit.syncHead(e);
+    e.op(W.br);
+    e.uleb(e.nest - 2);
+    e.close();
+    // Each poll stop has the same flag recipe with that pass's operands.
+    e.exit(b.pc, jc.code_done_stop);
+    e.brExit();
+    e.close();
+    e.x.mem.batch_charge = null;
+    jit.alu.restoreState(e, saved);
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {

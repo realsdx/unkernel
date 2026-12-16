@@ -485,6 +485,47 @@ test "a64 jit: indexed streams recheck the next page separately for reads and wr
     try t.expectEqual(@as(u8, 42), m.at(0x21000)[0]);
 }
 
+test "a64 jit: batched indexed updates poll each pass and recheck descending strides" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.map(0x20000, m.frame(), 2); // read-only
+    const gap = m.frame();
+    m.mapData(0x21000, 1);
+    m.code(0x10000, &.{
+        0xf862_6820, // ldr x0, [x1, x2]
+        0x9100_0400, // add x0, x0, #1
+        0xf822_6820, // str x0, [x1, x2]
+        0x8b03_0042, // add x2, x2, x3
+        0xeb04_005f, // cmp x2, x4
+        0x54ff_ff63, // b.lo back
+    });
+    try m.cpu.probe(0x21000, .write);
+    m.regs.x[1] = 0x20000;
+    m.regs.x[2] = 0x1000;
+    m.regs.x[3] = 16;
+    m.regs.x[4] = 0x2000;
+    // The fourth store raises the interrupt partway through a batch.
+    m.cpu.irq_pending = @ptrCast(@alignCast(m.at(0x21030).ptr));
+    try t.expectEqual(@as(u32, mach.EV_INTERRUPT), m.run(1000));
+    try t.expectEqual(@as(u64, 24), m.cpu.icount);
+    try t.expectEqual(@as(u64, 0x10000), m.regs.pc);
+    try t.expectEqual(@as(u64, 0x1040), m.regs.x[2]);
+    try t.expectEqual(@as(u32, 0x8000_0000), m.regs.nzcv);
+    try t.expectEqual(@as(u8, 0), m.at(0x21040)[0]);
+    if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&m).handbacks);
+
+    m.cpu.irq_pending = null;
+    m.regs.x[2] = 0x1000;
+    m.regs.x[3] = 0 -% @as(u64, 8);
+    m.at(0x20ff8)[0] = 42;
+    try t.expectEqual(@as(u32, mach.EV_FAULT), m.run(100));
+    try t.expectEqual(@as(u64, 32), m.cpu.icount);
+    try t.expectEqual(@as(u64, 0x10008), m.regs.pc);
+    try t.expectEqual(@as(u64, 43), m.regs.x[0]);
+    try t.expectEqual(@as(u8, 42), m.at(0x20ff8)[0]);
+    try t.expectEqual(@as(u8, 0), m.bytes(gap)[4088]);
+}
+
 test "a64 jit: a post-index stream never reuses a split load's scratch buffer" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();

@@ -88,7 +88,7 @@ fn mask(o: Op) u16 {
 
 /// Push an i32, nonzero when conditional branch o (either form) is taken
 /// (opexec.zig: B.cond, CBZ/CBNZ, TBZ/TBNZ).
-fn taken(e: *Emit, o: Op) void {
+pub fn taken(e: *Emit, o: Op) void {
     switch (o.h) {
         .bcond, .bcond_x => {
             // AL and NV (all 16 bits): taken whatever the flags.
@@ -1013,6 +1013,31 @@ fn guestAt(m: *Machine, pc: u64) bool {
         }
     }
     return false;
+}
+
+test "a64 jit branch: a batched loop keeps its home and refunds a side exit on any pass" {
+    var p = try Pair.init();
+    defer p.deinit();
+    var w: [70]u32 = @splat(svc);
+    w[0] = 0xaa08_03e1; // mov x1, x8
+    w[1] = movz(2, 24);
+    w[2] = encCbz(true, false, 9, 0x10008, 0x10100);
+    w[64] = 0x3840_1420; // ldrb w0, [x1], #1
+    w[65] = 0xf100_001f; // cmp x0, #0
+    w[66] = encBcond(1, 0x10108, 0x10114);
+    w[67] = 0xf100_0442; // subs x2, x2, #1
+    w[68] = encBcond(1, 0x10110, 0x10100);
+    w[69] = encCbz(true, false, 9, 0x10114, 0x10000);
+    p.load(&w, &.{});
+    var regs: Regs = .{ .pc = 0x10000 };
+    regs.x[8] = 0x40000;
+    _ = try p.go(regs, 5000);
+    if (jc.enabled) try tt.expect(!guestAt(&p.m[0], 0x10100));
+    for (1..18) |i| {
+        for (&p.m) |*m| m.at(0x40000)[i] = 1;
+        for ([_]u64{ 99, 100, 101, 347 }) |budget| _ = try p.go(regs, budget);
+        for (&p.m) |*m| m.at(0x40000)[i] = 0;
+    }
 }
 
 test "a64 jit branch: a self-loop runs inside a region as a guest: exact budgets, epoch stops" {

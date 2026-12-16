@@ -171,6 +171,7 @@ pub fn usage(o: Op) Use {
 }
 
 pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bool) void {
+    if (self_loop and k == 0 and e.rg == null) mem.batchStreams(e, b, e.x.member);
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
     const fast = if (family(o.h) == .none) gen.decode(o.aux()) else null;
     const aa: ?atomic.A = if (family(o.h) == .none and fast == null) atomic.decode(o.aux()) else null;

@@ -275,7 +275,7 @@ pub const State = if (enabled) extern struct {
     /// compiled (its code is that decode; see `noteHot`).
     member_op: [npool][max_members]u16,
     /// Per pool entry: virtual page of the region (of the block it was
-    /// first compiled for); | page_closed when it takes no further members.
+    /// first compiled for), with page_closed and page_specialised flags.
     page: [npool]u64,
     /// Per pool entry: module size in bytes.
     size: [npool]u16,
@@ -1130,6 +1130,9 @@ pub const Region = struct {
 /// State.page flag: the region takes no further members (it did not fit,
 /// or it is a self-loop's module of its own).
 const page_closed: u64 = 1 << 63;
+/// A loop with a specialised standalone body should not be copied into
+/// another region as a slower, ordinary member.
+const page_specialised: u64 = 1 << 62;
 
 /// `st` of member m of the region in pool entry i (without ref_bit).
 inline fn memberSt(i: usize, m: usize) u32 {
@@ -1268,6 +1271,8 @@ pub fn Jit(comptime I: type) type {
             tail: bool = false,
             /// cap_chain usable (State.chain): `chainOut` at every exit.
             chain: bool = false,
+            /// The ISA used a standalone loop optimisation lost in a region.
+            specialised: bool = false,
             /// Base index in `__indirect_function_table` (constant for this CPU instance).
             slot_base: u32 = 0,
 
@@ -2128,7 +2133,7 @@ pub fn Jit(comptime I: type) type {
             // loop: 457 MIPS as a member, 540 on its own).
             if (rg.n == 1 and selfLoop(cpu, b)) closed = true;
             if (rg.n >= @min(st.region_max, max_members)) closed = true;
-            st.page[i] = page | (if (closed) page_closed else 0);
+            st.page[i] = page | (if (closed) page_closed else 0) | (if (emitter(cpu).specialised) page_specialised else 0);
             for (0..max_members) |m| {
                 st.members[i][m] = if (m < rg.n) @intCast(rg.idx[m] + 1) else 0;
                 if (m >= rg.n) continue;
@@ -2183,6 +2188,7 @@ pub fn Jit(comptime I: type) type {
             const need = st.grow_threshold *| @max(1, st.size[s] >> 10);
             if (b.jx.hits < need) return false;
             b.jx.hits = 0;
+            if (st.page[b.jx.st & slot_mask] & page_specialised != 0) return false;
             // Already a member with this decode: the region stopped before it
             // (budget, interrupt, a page revalidated since).
             const me = blockIndex(cpu, b) + 1;
@@ -2335,12 +2341,16 @@ pub fn Jit(comptime I: type) type {
             return emitModuleClosed(cpu, b, rg, limit, false);
         }
 
-        /// A fresh Emit in cpu.priv.emit: the emission state (with the
+        /// The Emit in cpu.priv.emit: the emission state (with the
         /// ISA's planner scratch) stays off the kernel stack. One module is
         /// emitted at a time per CPU, as in `buf`.
-        fn newEmit(cpu: *Cpu, rg: ?*Region) *Emit {
+        fn emitter(cpu: *Cpu) *Emit {
             comptime std.debug.assert(@sizeOf(Emit) <= emit_size and @alignOf(Emit) <= 8);
-            const e: *Emit = @ptrCast(&cpu.priv.emit);
+            return @ptrCast(&cpu.priv.emit);
+        }
+
+        fn newEmit(cpu: *Cpu, rg: ?*Region) *Emit {
+            const e = emitter(cpu);
             e.* = Emit.init(&cpu.priv.jit, rg);
             return e;
         }
