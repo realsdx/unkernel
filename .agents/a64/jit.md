@@ -315,8 +315,10 @@ back to `tlbCheck` outside the probed page.
 In standalone loops `planStreams` can use spare `l_hoist` pairs for a
 host cursor and the first unsafe start. Small forward strides (constant
 or invariant register) need a TLB check on entry and at page boundaries.
-`batchStreams` can share the page, trip and budget guards across four or
-eight passes, still polling at every back edge. Side exits and poll stops
+`batchStreams` shares trip and budget guards across four or eight passes,
+still polling at every back edge. For long FP strides it checks the page
+two passes at a time: if the next pair would cross the page, charge the
+first pair and continue in the ordinary body. Side exits and poll stops
 charge the completed passes; an exceptional scalar result resumes at its
 ordinary FP op, not at the start of the pass.
 

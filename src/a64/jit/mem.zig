@@ -1398,6 +1398,25 @@ pub fn resumeFp(e: *Emit, k: usize) void {
     e.uleb(e.nest - e.x.mem.fp_resume[k]);
 }
 
+/// A long-stride FP load can have only two or three safe starts left
+/// after the ordinary pass that populated its cursor.
+fn splitGuard(p: Plan, bound: Bound) bool {
+    return bound.fp and bound.passes == 4 and p.mode == .stream and p.delta > 64;
+}
+
+fn outsidePage(e: *Emit, p: Plan, passes: u8) void {
+    const cursor = cm.l_hoist + @as(u32, p.slot);
+    e.get(cursor);
+    if (p.mode == .stream_reg) {
+        cm.get(e, @intCast(p.delta));
+        e.k64(passes);
+        e.op(W.i64_mul);
+    } else e.k64(@as(u64, p.delta) * passes);
+    e.op(W.i64_add);
+    e.get(cursor + 1);
+    e.op(W.i64_ge_u);
+}
+
 /// Keep every guest operation and back-edge poll, sharing the page,
 /// budget and trip checks. Entry, page changes and tails run normally.
 pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
@@ -1405,7 +1424,9 @@ pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     e.specialised = true;
     const batch = bound.passes;
     const body = o[0 .. o.len - 1];
+    const plan = e.x.mem.plan[0..body.len];
     const n: u64 = b.ninsn;
+    const loop = e.nest;
     if (bound.fp) {
         // Each block ends immediately before its ordinary FP operation.
         var k = body.len;
@@ -1423,6 +1444,7 @@ pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
         }
     }
     e.open(W.block, W.void_t); // ordinary pass
+    const ordinary = e.nest;
     e.get(jc.l_jl);
     e.k64(n * batch);
     e.op(W.i64_lt_u);
@@ -1435,24 +1457,34 @@ pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     }
     // Live cursors advance by small, nonnegative strides. Testing the
     // final cursor covers every intermediate one; expired limits fail too.
-    for (e.x.mem.plan[0..body.len]) |p| {
+    var ordinary_next = false;
+    for (plan) |p| {
         if (p.mode != .stream and p.mode != .stream_reg) continue;
-        const cursor = cm.l_hoist + @as(u32, p.slot);
-        e.get(cursor);
-        if (p.mode == .stream_reg) {
-            cm.get(e, @intCast(p.delta));
-            e.k64(batch);
-            e.op(W.i64_mul);
-        } else e.k64(@as(u64, p.delta) * batch);
-        e.op(W.i64_add);
-        e.get(cursor + 1);
-        e.op(W.i64_ge_u);
+        const check: u8 = if (splitGuard(p, bound)) 2 else batch;
+        // Even from byte zero the next guard cannot fit. Skip that
+        // failed attempt and go straight to the checked ordinary pass.
+        if (p.mode == .stream and p.delta * (batch + check) >= 4096) ordinary_next = true;
+        outsidePage(e, p, check);
         e.ops(&.{ W.br_if, 0 });
     }
 
     const saved = jit.alu.saveState(e);
     e.open(W.block, W.void_t); // poll stop
     for (0..batch) |pass| {
+        if (pass == 2) {
+            for (plan) |p| {
+                if (!splitGuard(p, bound)) continue;
+                outsidePage(e, p, 2);
+                e.open(W.@"if", W.void_t);
+                // Both passes have polled. Pay for them and leave the
+                // ordinary pass prepaid, just like a full batch.
+                charge(e, n * pass);
+                jit.syncHead(e);
+                e.op(W.br);
+                e.uleb(e.nest - ordinary);
+                e.close();
+            }
+        }
         e.x.mem.batch_charge = @intCast(n * pass);
         for (body, 0..) |op, k| {
             const at: At = .{ .k = k, .pc = b.pc +% (4 * k), .b = b, .self_loop = true };
@@ -1480,7 +1512,7 @@ pub fn batchStreams(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     charge(e, n * batch);
     jit.syncHead(e);
     e.op(W.br);
-    e.uleb(e.nest - 2);
+    e.uleb(e.nest - (if (ordinary_next) ordinary else loop));
     e.close();
     // Each poll stop has the same flag recipe with that pass's operands.
     e.exit(b.pc, jc.code_done_stop);

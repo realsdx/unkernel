@@ -1307,6 +1307,46 @@ test "a64 jit branch: exceptional FP in a strip resumes after both post-index lo
     }
 }
 
+test "a64 jit branch: long-stride FP short strip accounts for the next load and page fault" {
+    var p = try Pair.init();
+    defer p.deinit();
+    const one: u64 = @bitCast(@as(f64, 1.0));
+    for (&p.m) |*m| {
+        m.mapData(0x50000, 1);
+        _ = m.frame();
+        m.mapData(0x51000, 1);
+        for (0..16) |i| std.mem.writeInt(u64, m.at(0x40000 + i * 8)[0..8], one, .little);
+        // A cold FP path on pass four, inside or just after the strip.
+        std.mem.writeInt(u64, m.at(0x40018)[0..8], 0x7ff0_0000_0000_0001, .little);
+        for (0..32) |i| std.mem.writeInt(u64, m.at(0x50000 + i * 256)[0..8], one, .little);
+    }
+    for ([_]u32{ 768, 1024 }) |stride| {
+        p.load(&.{
+            0xfc40_8421, // ldr d1, [x1], #8
+            0xfd40_0042, // ldr d2, [x2]
+            0xf100_0463, // subs x3, x3, #1
+            0x9100_0042 | (stride << 10), // add x2, x2, #stride
+            0x1f42_0020, // fmadd d0, d1, d2, d0
+            encBcond(1, 0x10014, 0x10000),
+        }, &.{});
+        for (&p.m) |*m| {
+            try m.cpu.probe(0x40000, .read);
+            try m.cpu.probe(0x50000, .read);
+            try m.cpu.probe(0x51000, .read);
+        }
+        var regs: Regs = .{ .pc = 0x10000, .fpsr = @import("../common.zig").FPSR_IXC };
+        regs.x[1] = 0x40000;
+        regs.x[2] = 0x50000;
+        regs.x[3] = 16;
+        for (1..76) |budget| _ = try p.go(regs, budget);
+        // Exactly three loads fit: one checked, then the first half of four.
+        regs.x[2] = 0x52000 - 3 * stride;
+        try tt.expectEqual(@as(u32, mach.EV_FAULT), try p.go(regs, 100));
+        try tt.expectEqual(@as(u64, 19), p.m[0].cpu.icount);
+        try tt.expectEqual(@as(u64, 0x10004), p.m[0].regs.pc);
+    }
+}
+
 test "a64 jit branch: two FP resume points before a post-index store and precise page fault" {
     var p = try Pair.init();
     defer p.deinit();
