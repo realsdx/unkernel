@@ -19,6 +19,7 @@ const a64_guests = [_][]const u8{
     "simdfptest",
     "dottest",
     "bench",
+    "streams",
 };
 /// A64 builds of portable C guests outside test/guest/a64 (name, source).
 const a64_ports = [_][2][]const u8{

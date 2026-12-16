@@ -2,6 +2,7 @@
 // Copyright (C) 2026 unkernel contributors
 // zig build; node test/kwemu-chrome.mjs [--chrome PATH] [--baseline OLD_ZIG_OUT] [--reps 9]
 // --prefix DIR selects the candidate (default zig-out); --only mem,fp selects cases.
+// --streams runs a separate set of numeric, hashing and dependent-load loops.
 // ZIG and WASM_OPT override the tools under vendor/toolchain or on PATH.
 // Same C sources and inputs, compiled directly to wasm32-wasi and as Linux
 // AArch64 ELFs. Time execution (including guest JIT), not loading the images.
@@ -10,13 +11,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
-import { openPage, opt, verbose } from "../web/test/lib.mjs";
+import { flag, openPage, opt, verbose } from "../web/test/lib.mjs";
 
 const prefix = opt("prefix", "zig-out");
 const baseline = opt("baseline");
 const reps = Number(opt("reps", 9));
 const only = opt("only")?.split(",");
-const suite = [
+const suite = flag("streams") ? ["sum", "dot", "norm", "axpy", "hash", "chase"].map(name => [name, "streams", name]) : [
   ["sieve+fib", "bench", "2000000", "3", "27"],
   ...["mem", "fib", "fp", "sha", "interp"].map(name => [name, "kbench", name]),
 ];
