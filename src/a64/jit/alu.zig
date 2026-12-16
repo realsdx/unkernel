@@ -35,8 +35,10 @@
 //! the interpreter computes their flags, so that 64-bit compares give the
 //! 32-bit answers) and what they mean in `Ext` (`Kind`: NZCV of A - B, of
 //! A + B, or N and Z of a logical result R; for CCMP/CCMN those if l_fc !=
-//! 0, else its constant). A consumer computes its condition from them
-//! directly (CMP + B.cond is one i64 compare, CSEL a compare and a select,
+//! 0, else its constant). When only CMP #imm of one width reaches the
+//! epilogue, l_fb and l_fc can carry just the source and immediate instead
+//! (`expandCmp`). A consumer computes its condition from them
+//! directly (CMP + B.cond is one compare, CSEL a compare and a select,
 //! ADC's carry a compare). NZCV is materialised into l_nzcv by `sync` on
 //! the path that leaves, or, when a producer's flags reach the end of its
 //! member anyway (where it exits or hands back), once right after the
@@ -69,7 +71,7 @@ pub const kinds = [_]ops.H{
 
 // The lazy-flag locals (common.zig: l_alu + 0..3).
 const l_fa = cm.l_alu; // A
-const l_fb = cm.l_alu + 1; // B (when not a constant)
+const l_fb = cm.l_alu + 1; // B (when not a constant); compact CMP: unshifted A
 const l_fr = cm.l_alu + 2; // R
 const l_fc = cm.l_alu + 3; // CCMP/CCMN: its condition held; packAtExit: a producer ran
 
@@ -196,6 +198,9 @@ const ExitRecipe = struct {
     kind: Kind = .exact,
     mixed: bool = false,
     incoming_z: bool = false,
+    /// Only CMP #imm of one width. Keep the source and imm + 1 until exit;
+    /// l_fc == 0 still distinguishes paths on which no producer ran.
+    cmp_shift: ?u6 = null,
 };
 
 /// Region-wide NZCV liveness state (computed once in `beginRegion`, preserved
@@ -259,6 +264,10 @@ fn exitRecipe(e: *Emit, o: []const Op, prior: ExitRecipe) ?ExitRecipe {
             else => return null,
         };
         if (recipe.kind != .exact and recipe.kind != next) recipe.mixed = true;
+        const shift: ?u6 = if (op.h == .adds_i and op.e != 0 and op.f == 0) @intCast(op.d) else null;
+        if (recipe.kind == .exact) {
+            recipe.cmp_shift = shift;
+        } else if (recipe.cmp_shift != shift) recipe.cmp_shift = null;
         recipe.kind = next;
         written = true;
     }
@@ -270,6 +279,7 @@ fn startRecipe(e: *Emit, recipe: ExitRecipe) void {
     if (recipe.incoming_z and recipe.kind != .exact) {
         // Seed R from incoming Z for the first pass; thereafter every
         // producer updates R, even in another member of the region.
+        e.x.alu_rg.exit.cmp_shift = null;
         e.get(cm.l_nzcv);
         e.k64(1 << 30);
         e.op(W.i64_and);
@@ -506,6 +516,10 @@ fn produced(e: *Emit, at: At, kind: Kind, bk: ?u64, ccmp: bool, def: u4) void {
     const exit = e.x.alu_rg.exit;
     if (exit.kind != .exact) {
         std.debug.assert((exit.mixed or exit.kind == kind) and !ccmp);
+        if (exit.cmp_shift) |cw| {
+            e.k64((bk.? >> cw) + 1);
+            return e.set(l_fc);
+        }
         // Different producers may have different immediate operands.
         if (bk) |b| {
             e.k64(b);
@@ -560,6 +574,51 @@ fn condOf(mask: u16) ?u4 {
 
 fn pushB(e: *Emit) void {
     if (e.x.alu.bk) |k| e.k64(k) else e.get(l_fb);
+}
+
+/// Reconstruct the ordinary lazy operands only where R is needed. Within
+/// a member B is constant, so l_fb keeps A across repeated flag reads.
+/// Only the common epilogue (bk == null) can reuse l_fb for B.
+fn expandCmp(e: *Emit) void {
+    const cw = e.x.alu_rg.exit.cmp_shift orelse return;
+    e.get(l_fb);
+    shl(e, cw);
+    e.tee(l_fa);
+    if (e.x.alu.bk) |k| {
+        e.k64(k);
+    } else {
+        e.get(l_fc);
+        e.k64(1);
+        e.op(W.i64_sub);
+        shl(e, cw);
+        e.tee(l_fb);
+    }
+    e.op(W.i64_sub);
+    e.set(l_fr);
+}
+
+fn compare(e: *Emit, c: u4) void {
+    const cmp_shift = e.x.alu_rg.exit.cmp_shift;
+    const w = cmp_shift == 32;
+    e.get(if (cmp_shift != null) l_fb else l_fa);
+    if (w) e.op(W.i32_wrap);
+    if (e.x.alu.bk == 0 and (c == 0 or c == 9)) return e.op(if (w) W.i32_eqz else W.i64_eqz);
+    if (w) e.k32(@intCast(e.x.alu.bk.? >> 32)) else pushB(e);
+    const op: u8 = switch (c) {
+        0 => W.i64_eq,
+        1 => W.i64_ne,
+        2 => W.i64_ge_u, // CS
+        3 => W.i64_lt_u, // CC
+        8 => W.i64_gt_u, // HI: C & !Z
+        9 => W.i64_le_u,
+        10 => W.i64_ge_s, // GE: N == V
+        11 => W.i64_lt_s,
+        12 => W.i64_gt_s,
+        13 => W.i64_le_s,
+        else => unreachable,
+    };
+    // The two compare opcode ranges have identical order.
+    e.op(if (w) op - (W.i64_eq - W.i32_eq) else op);
 }
 
 /// Push V in bit 63: (A ^ B) & (A ^ R) for A - B, (A ^ R) & (B ^ R) for
@@ -623,6 +682,7 @@ fn zero(e: *Emit, ne: bool) void {
 fn inner(e: *Emit, c: u4) void {
     const pos = c & 1 == 0; // even: the condition, odd: its negation
     if (c >> 1 == 2) { // MI / PL: N, the sign of R, whatever the kind
+        expandCmp(e);
         e.get(l_fr);
         return sign(e, pos);
     }
@@ -630,35 +690,13 @@ fn inner(e: *Emit, c: u4) void {
     switch (e.x.alu.kind) {
         .exact => unreachable,
         .sub => switch (c >> 1) {
-            1 => if (bk_zero) e.k32(@intFromBool(pos)) else { // CS / CC
-                e.get(l_fa);
-                pushB(e);
-                e.op(if (pos) W.i64_ge_u else W.i64_lt_u);
-            },
+            1 => if (bk_zero) e.k32(@intFromBool(pos)) else compare(e, c), // CS / CC
             3 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
+                expandCmp(e);
                 overflow(e);
                 sign(e, pos);
             },
-            else => { // compares of A and B
-                if (bk_zero and (c == 0 or c == 9)) {
-                    e.get(l_fa);
-                    e.op(W.i64_eqz);
-                } else {
-                    e.get(l_fa);
-                    pushB(e);
-                    e.op(switch (c) {
-                        0 => W.i64_eq,
-                        1 => W.i64_ne,
-                        8 => W.i64_gt_u, // HI: C & !Z
-                        9 => W.i64_le_u,
-                        10 => W.i64_ge_s, // GE: N == V
-                        11 => W.i64_lt_s,
-                        12 => W.i64_gt_s,
-                        13 => W.i64_le_s,
-                        else => unreachable,
-                    });
-                }
-            },
+            else => compare(e, c),
         },
         .add => switch (c >> 1) {
             0 => zero(e, !pos), // EQ / NE
@@ -759,6 +797,7 @@ pub fn nzcv(e: *Emit) void {
 fn materialise(e: *Emit) void {
     const x = &e.x.alu;
     if (x.kind == .exact) return e.get(cm.l_nzcv);
+    expandCmp(e);
     e.statInc(jc.Jx.sync_site + e.site);
     e.site = 0; // a sync no caller named is an exit
     // N: bit 63 of R to bit 31
@@ -979,6 +1018,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             }
             const sub = o.e != 0;
             cm.get(e, o.b);
+            if (e.x.alu_rg.exit.cmp_shift != null) {
+                e.set(l_fb);
+                return produced(e, at, .sub, ~o.imm, false, 0);
+            }
             shl(e, cw);
             addsFlags(e, at, sub, if (sub) ~o.imm else o.imm, cw, if (o.f != 0) o.a else ops.zr, false, 0);
         },
@@ -1535,4 +1578,19 @@ fn selfLoop(r: std.Random, out: []u32, pc: u64) usize {
 test "a64 jit alu: flags in a self-loop" {
     try kt.kind(.adds_i, selfLoop, .{ .rounds = 300, .words = 12, .budget = 1000 });
     try kt.kind(.adds_i, selfLoop, .{ .rounds = 100, .words = 12, .budget = 54_321, .seed = 2 });
+}
+
+test "a64 jit alu: immediate compare survives source overwrite and repeated NZCV reads" {
+    try kt.kind(.adds_i, struct {
+        fn loop(r: std.Random, out: []u32, _: u64) usize {
+            out[0] = 0xf940_0289; // ldr x9, [x20]: may leave before CMP
+            out[1] = 0x7100_001f | kt.sf(r) | (r.uintLessThan(u32, 2) << 22) | (imm12(r) << 10); // cmp w0/x0, #imm
+            out[2] = 0x9100_0400; // add x0, x0, #1
+            out[3] = 0xd53b_4201; // mrs x1, nzcv
+            out[4] = 0x9a84_0062 | ((4 + r.uintLessThan(u32, 4)) << 12); // csel x2, x3, x4, mi/pl/vs/vc
+            out[5] = 0x9a87_00c5 | (r.uintLessThan(u32, 14) << 12); // csel x5, x6, x7, cond
+            out[6] = 0x17ff_fffa; // b back
+            return 7;
+        }
+    }.loop, .{ .words = 7, .rounds = 80, .budget = 35, .warm_tlb = true });
 }

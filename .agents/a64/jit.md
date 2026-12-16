@@ -220,7 +220,9 @@ the first.
   `packAtExit` can pack just once in the epilogue. `l_alu + 3` is zero
   until the first producer runs: an earlier fault keeps the incoming
   flags. It tags the last kind when kinds differ. Incoming EQ/NE tests
-  use R, seeded from Z.
+  use R, seeded from Z. With only CMP #imm of one width and no incoming
+  reads, `l_alu + 1` and `+ 3` can instead hold the source and immediate
+  plus one (`expandCmp`).
 - Otherwise `alu.beginMember` starts each member with nothing known but
   l_nzcv. In a v1 region, a member that writes NZCV before reading it
   (`head_dead`) and has exactly one incoming site, from an earlier
@@ -239,7 +241,7 @@ the first.
 forms shifted left by 32), and records what the flags are: NZCV of A - B
 (SUBS, CMP), of A + B (ADDS, CMN), or N and Z of a logical R (ANDS, TST);
 CCMP/CCMN add their condition in `l_alu + 3` and their default NZCV.
-`cond` computes from that: CMP + B.cond or CSEL is one i64 compare (EQ
+`cond` computes from that: CMP + B.cond or CSEL is one compare (EQ
 `a == b`, HS `ge_u`, GT `gt_s`, ...), MI/PL the sign of R, VS/VC and the
 signed conditions after CMN from the overflow term, a CCMP chain a
 `select`; ADC's carry is `cond(HS)`. Outside `packAtExit`, NZCV is packed
