@@ -1438,8 +1438,8 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
 /// FMADD, FMSUB, FNMADD, FNMSUB where the host's relaxed multiply-adds are
 /// fused (jitcore.zig cap_fma): lane 0 of f64x2/f32x4 relaxed_madd (FMADD,
 /// FNMSUB) or relaxed_nmadd (FMSUB, FNMADD) of Vn, Vm and Va (negated for
-/// FNMADD, FNMSUB), each with its lane 0 in every lane, so the other lanes
-/// compute the same and are dropped. Arm's FPMulAdd negates operands, which
+/// FNMADD, FNMSUB). Wasm arithmetic is lane-wise and non-trapping: inspect
+/// only lane 0 and clear the others on writeback. Arm's FPMulAdd negates operands, which
 /// for every number (zeros too) is IEEE fma with the product or addend
 /// negated, as these ops are. The hot path, one test: FPCR fast, FPSR.IXC
 /// set, and a result in range (as FADD's: no operand was a NaN or an
@@ -1464,21 +1464,17 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     const t7 = cm.l_t + 7;
     const neg_a = (f.op & 2) != 0;
     const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
-    for ([_]u8{ f.n, f.m, f.a }) |r| {
-        cm.getV(e, r);
-        if (dbl) {
-            e.vlane(cm.S.i64x2_extract_lane, 0);
-            e.vop(cm.S.i64x2_splat);
-        } else {
-            e.vlane(cm.S.i32x4_extract_lane, 0);
-            e.vop(cm.S.i32x4_splat);
-        }
-    }
+    cm.getV(e, f.n);
+    cm.getV(e, f.m);
+    cm.getV(e, f.a);
     if (neg_a) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
     e.vop(if (dbl)
         (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
     else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
-    if (dbl) e.vlane(cm.S.i64x2_extract_lane, 0) else {
+    if (dbl) {
+        e.tee(cm.l_q);
+        e.vlane(cm.S.i64x2_extract_lane, 0);
+    } else {
         e.vlane(cm.S.i32x4_extract_lane, 0);
         e.op(W.i64_ext_u);
     }
@@ -1489,8 +1485,13 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     fzOk(e, &.{ f.n, f.m, f.a }, dbl, t7, .registers);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
-    e.get(t0);
-    cm.setScalar(e, vlo(f.d));
+    if (dbl) {
+        e.get(cm.l_q);
+        cm.setV64(e, f.d);
+    } else {
+        e.get(t0);
+        cm.setScalar(e, vlo(f.d));
+    }
     e.op(W.@"else");
     // t1 = "an exact zero", the operands looked at only for a zero result
     e.k64(0);

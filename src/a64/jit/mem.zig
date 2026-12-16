@@ -467,9 +467,14 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .ldr_v => {
             const n: u64 = @as(u64, 1) << @intCast(o.d);
             const a = emitAddr(e, o, at, r_off, n, o.e == 2, o.e == 1, o.f);
-            e.mem(loadOp(n, false), 0, a.off);
+            if (e.simd and n >= 4) {
+                vmem(e, if (n == 4) cm.S.v128_load32_zero else cm.S.v128_load64_zero, a.off);
+                cm.setV(e, vreg(o.a));
+            } else {
+                e.mem(loadOp(n, false), 0, a.off);
+                cm.setScalar(e, o.a);
+            }
             if (o.e == 1) writeback(e, o); // the base is an X register
-            cm.setScalar(e, o.a);
         },
         .ldr_q_i, .ldr_q_w, .ldr_q_r => {
             const a = emitAddr(e, o, at, r_off, 16, o.h == .ldr_q_r, o.h == .ldr_q_w, o.f);
