@@ -826,6 +826,26 @@ test "a64 jit branch: the budget ends at every position of compiled loops" {
     }
 }
 
+test "a64 jit branch: close an inner loop at its decision or a followed jump's fall-through" {
+    var p = try Pair.init();
+    defer p.deinit();
+    const cpu = p.m[0].cpu;
+    p.load(&.{ movz(2, 2), 0xf100_0400, encBcond(1, 0x10008, 0x10004), movz(2, 3), svc }, &.{});
+    const inner = try cpu.lookupIn(tier.Blocks, 0x10000);
+    try tt.expectEqual(ops.H.bcond, jit.ops(cpu, inner)[inner.n - 1].h);
+    var regs: Regs = .{ .pc = 0x10000 };
+    for ([_]u64{ 1, 4 }) |count| {
+        regs.x[0] = count;
+        for (1..14) |budget| _ = try p.go(regs, budget);
+    }
+    p.load(&.{ svc, 0x9100_0442, encB(0x10008, 0x10004) }, &.{});
+    regs.pc = 0x10008;
+    const loop = try cpu.lookupIn(tier.Blocks, regs.pc);
+    try tt.expectEqual(@as(u8, 2), loop.ninsn);
+    try tt.expectEqual(ops.H.goto, jit.ops(cpu, loop)[loop.n - 1].h);
+    for (1..17) |budget| _ = try p.go(regs, budget);
+}
+
 /// A self-loop entered from a region: A: movz x3, #3; cbz x9, L. L
 /// (0x10100): subs x3, x3, #1; b.ne L. M (L's end): movz x1, #2; cbz x9, A
 /// (x9 = 0). L keeps a module of its own and joins A's region as a guest

@@ -18,13 +18,15 @@ through `Cpu.opIndex(b.op)` (tenured ops are numbered, not indexed).
 
 Up to 64 instructions (`max_block`; shorter blocks: a64/performance.md,
 Rejected designs) inside one page in execution order. B.cond,
-CBZ/CBNZ and TBZ/TBNZ are side exits; B and BL to the same page are
+CBZ/CBNZ and TBZ/TBNZ are side exits unless they close a loop in the
+straight-line prefix or target the block start. B and BL to the same page are
 followed (`b_f`, `bl_f`: the op stays, so the instruction count stays
 exact, and BL's link is in the op). A block ends at BR/BLR/RET, a branch
-to another page or to its own start, SVC, BRK, HVC/SMC/HLT, UDF and the
-unallocated space, ISB, or the page end; a block that does not end in a
-branch gets a `goto`. In the arena a block's ops are followed by its raw
-words, four per 16-byte slot, which `validate` compares.
+to another page, a return to its start (even by fall-through), SVC, BRK,
+HVC/SMC/HLT, UDF and the unallocated space, ISB, or the page end; a block
+that does not end in a branch gets a `goto`. In the arena a block's ops
+are followed by its raw words, four per 16-byte slot, which `validate`
+compares.
 
 ## Ops
 

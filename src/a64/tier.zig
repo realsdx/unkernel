@@ -5,9 +5,10 @@
 //! code coherence (IC IVAU and the cross-CPU code epoch).
 //!
 //! A block is up to `max_block` instructions inside one page in execution
-//! order: conditional branches (B.cond, CBZ/CBNZ, TBZ/TBNZ) are side exits,
-//! B and BL inside the page are followed; it ends at an indirect branch, a
-//! branch to another page or back to its own start, SVC/BRK/ISB and
+//! order: conditional branches (B.cond, CBZ/CBNZ, TBZ/TBNZ) are side exits
+//! unless they close a loop in the straight-line prefix. B and BL inside
+//! the page are followed; a block ends at an indirect branch, a direct
+//! branch to another page, a return to its start, SVC/BRK/ISB and
 //! unallocated space, or the page end. Its ops sit in the op arena at
 //! b.op, followed by the raw words (4 per slot) that `validate` compares.
 //! Budget and icount are exact (a block that does not fit the budget is
@@ -86,7 +87,10 @@ pub const Blocks = struct {
             // without a lookup (see `run`).
             if (end and n + 1 < max_block) {
                 if (ops.sideExit(d.h())) |hx| {
-                    if (d.imm != pc) {
+                    // If the target is inside the straight-line prefix,
+                    // keep the loop's cold fall-through out of this block.
+                    const inner = next == pc +% (4 * (n + 1)) and d.imm > pc and d.imm < next;
+                    if (d.imm != pc and !inner) {
                         d.lo = (d.lo & ~@as(u64, 0xff)) | @intFromEnum(hx);
                         end = false;
                     }
@@ -106,7 +110,10 @@ pub const Blocks = struct {
             const slot: *[2]u64 = @ptrCast(&o[n]);
             slot.* = .{ d.lo, d.imm };
             n += 1;
-            if (end or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
+            // Following a B to an earlier address can reach the block's
+            // start again by fall-through. Close the loop with a goto
+            // instead of decoding more copies up to max_block.
+            if (end or cur == pc or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
         }
         const ninsn = n;
         if (!end or o[n - 1].h == .generic) {
