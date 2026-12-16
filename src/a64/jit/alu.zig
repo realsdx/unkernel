@@ -604,6 +604,28 @@ fn compare(e: *Emit, c: u4) void {
     if (w) e.op(W.i32_wrap);
     if (e.x.alu.bk == 0 and (c == 0 or c == 9)) return e.op(if (w) W.i32_eqz else W.i64_eqz);
     if (w) e.k32(@intCast(e.x.alu.bk.? >> 32)) else pushB(e);
+    compareOp(e, c, w);
+}
+
+/// Preview a CMP in the next page without overwriting current NZCV.
+/// The caller has proved the inputs unchanged up to the comparison.
+pub fn previewCmp(e: *Emit, cmp: Op, mask: u16) bool {
+    const c = condOf(mask) orelse return false;
+    if ((c >= 4 and c < 8) or c >= 14) return false;
+    const w = if (cmp.h == .adds_i) cmp.d != 0 else cmp.g & 8 != 0;
+    cm.get(e, cmp.b);
+    if (w) e.op(W.i32_wrap);
+    if (cmp.h == .adds_i) {
+        if (w) e.k32(@intCast(~cmp.imm >> 32)) else e.k64(~cmp.imm);
+    } else {
+        cm.get(e, cmp.c);
+        if (w) e.op(W.i32_wrap);
+    }
+    compareOp(e, c, w);
+    return true;
+}
+
+fn compareOp(e: *Emit, c: u4, w: bool) void {
     const op: u8 = switch (c) {
         0 => W.i64_eq,
         1 => W.i64_ne,

@@ -211,7 +211,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (at.self_loop) {
                 e.backEdge(at.b);
             } else if (e.rg) |rg| {
-                if (rg.memberAt(o.imm)) |t| e.toMember(rg, t) else e.exit(o.imm, jc.code_done);
+                if (rg.memberAt(o.imm)) |t| {
+                    if (!e.v2 and o.h == .goto and (o.imm ^ at.b.pc) >> 12 != 0) pageTail(e, rg, t);
+                    e.toMember(rg, t);
+                } else e.exit(o.imm, jc.code_done);
             } else {
                 e.exit(o.imm, jc.code_done);
             }
@@ -237,6 +240,56 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.set(cm.l_code);
         },
         else => unreachable,
+    }
+}
+
+/// A page can end a few instructions before the loop's own back edge.
+/// Test the branch early only across non-faulting ALU ops. Its inputs
+/// (or those of a single CMP) must be available before the page turn.
+fn pageTail(e: *Emit, rg: *Region, t: usize) void {
+    const b = rg.block(t);
+    const tail = jit.ops(rg.cpu, b);
+    const max_prefix = 16;
+    var written: u32 = 0;
+    var cmp: ?Op = null;
+    for (tail[0..@min(tail.len, max_prefix + 1)], 0..) |op, k| {
+        if (jit.family(op.h) == .alu) {
+            const u = alu.usage(op);
+            if (u.flags_read) return;
+            if (u.flags_write) {
+                if (cmp != null or u.read & written != 0) return;
+                const imm = op.h == .adds_i and op.e == 1 and op.f == 0;
+                const reg = op.h == .adds_rr and op.g & ~@as(u8, 8) == 1;
+                if (!imm and !reg) return;
+                cmp = op;
+            }
+            written |= u.write;
+            continue;
+        }
+        if (op.imm != rg.block(rg.cur).pc) return;
+        if (!ops.isSide(op.h) and ops.sideExit(op.h) == null and op.h != .b) return;
+        if (usage(op).read & written != 0) return;
+        if (op.h == .b) {
+            e.open(W.block, W.void_t);
+        } else {
+            if (cmp != null and usage(op).flags_read) {
+                if (!alu.previewCmp(e, cmp.?, mask(op))) return;
+            } else taken(e, op);
+            e.open(W.@"if", W.void_t);
+        }
+        e.enterPrefix(rg, t, k + 1);
+        // The head's dead/last masks are indexed by different ops. Keep
+        // its head_dead property for the jump back to its own loop.
+        const saved = e.x.alu;
+        e.x.alu.dead = 0;
+        e.x.alu.last = 0;
+        for (tail[0..k], 0..) |a, j| {
+            alu.emit(e, a, .{ .k = j, .pc = b.pc +% (4 * j), .b = b, .self_loop = false });
+        }
+        e.repeatMember(rg, t);
+        e.x.alu = saved;
+        e.close();
+        return;
     }
 }
 
@@ -920,6 +973,75 @@ test "a64 jit branch: close an inner loop at its decision or a followed jump's f
     try tt.expectEqual(@as(u8, 2), loop.ninsn);
     try tt.expectEqual(ops.H.goto, jit.ops(cpu, loop)[loop.n - 1].h);
     for (1..17) |budget| _ = try p.go(regs, budget);
+}
+
+test "a64 jit branch: page-split loop keeps both entry checks and the side-exit refund" {
+    var p = try Pair.init();
+    defer p.deinit();
+    const head = 0x10ff8;
+    const tail = 0x11000;
+    p.load(&.{}, &.{});
+    for (&p.m) |*m| {
+        // SUBS X0,X0,#1; STR W8,[X1],#4; then MOV and ADD before B.NE.
+        @memcpy(m.at(head), std.mem.sliceAsBytes(&[_]u32{ 0xf100_0400, 0xb800_4428 }));
+        m.code(tail, &.{ 0x2a00_03e3, 0x9100_0484, encBcond(1, tail + 8, head), movz(5, 9), svc });
+        try m.cpu.probe(0x40000, .write);
+        _ = try m.cpu.lookupIn(tier.Blocks, tail);
+    }
+    var regs: Regs = .{ .pc = head };
+    regs.x[0] = 7;
+    regs.x[1] = 0x40000;
+    try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 100));
+    if (jc.enabled) try tt.expect(regionFormed(&p.m[0]));
+    for ([_]u64{ head, tail }) |pc| {
+        regs.pc = pc;
+        for (1..42) |budget| _ = try p.go(regs, budget);
+    }
+    // The third store interrupts at the page boundary, before the
+    // already validated tail. No tail instruction of pass three retires.
+    const m = &p.m[0];
+    regs.pc = head;
+    m.regs = regs;
+    m.regs.x[8] = 1;
+    m.cpu.icount = 0;
+    m.cpu.irq_pending = @ptrCast(@alignCast(m.at(0x40008).ptr));
+    try tt.expectEqual(@as(u32, mach.EV_INTERRUPT), m.run(100));
+    try tt.expectEqual(@as(u64, 12), m.cpu.icount);
+    try tt.expectEqual(@as(u64, tail), m.regs.pc);
+    try tt.expectEqual(@as(u64, 2), m.regs.x[4]);
+    m.cpu.irq_pending = null;
+    @memset(m.at(0x40000)[0..12], 0);
+    // A still-valid head must not bypass revalidation of a new tail.
+    // CBNZ also cannot be tested before its input is decremented.
+    for (&p.m) |*mm| {
+        @memcpy(mm.at(tail)[0..12], std.mem.sliceAsBytes(&[_]u32{ 0xd100_0442, encCbz(true, true, 2, tail + 4, head), svc }));
+        mm.cpu.flushAll();
+    }
+    regs.x[2] = 4;
+    try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 100));
+    try tt.expectEqual(@as(u64, 17), m.cpu.icount);
+}
+
+test "a64 jit branch: page-split loop previews W and X compares without committing flags" {
+    var p = try Pair.init();
+    defer p.deinit();
+    const head = 0x10ffc;
+    const tail = 0x11000;
+    // ADD X0,X0,#1; [page turn] CMP W0/X0,#6 or W5/X5; MOV W1,W0; B.LO.
+    for ([_]u32{ 0x7100_181f, 0xf100_181f, 0x6b05_001f, 0xeb05_001f }) |cmp| {
+        p.load(&.{}, &.{});
+        for (&p.m) |*m| {
+            std.mem.writeInt(u32, m.at(head)[0..4], 0x9100_0400, .little);
+            m.code(tail, &.{ cmp, 0x2a00_03e1, encBcond(3, tail + 8, head), svc });
+            _ = try m.cpu.lookupIn(tier.Blocks, tail);
+        }
+        var regs: Regs = .{ .pc = head, .nzcv = 0x9000_0000 };
+        regs.x[5] = 6;
+        for ([_]u64{ 0, 1 << 32, 0xffff_ffff }) |x| {
+            regs.x[0] = x;
+            for (1..30) |budget| _ = try p.go(regs, budget);
+        }
+    }
 }
 
 test "a64 jit branch: dense BR dispatch enters only exact, checked member PCs" {

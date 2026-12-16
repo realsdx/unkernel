@@ -1604,29 +1604,7 @@ pub fn Jit(comptime I: type) type {
             /// member being run (an indirect jump) needs no op or generation
             /// test, and continues in the member's own loop.
             pub fn toMember(e: *Emit, rg: *Region, t: usize) void {
-                if (t == rg.cur) {
-                    const b = rg.block(t);
-                    I.poll(e);
-                    e.get(l_jl);
-                    e.k64(b.ninsn);
-                    e.op(W.i64_lt_u);
-                    e.op(W.i32_or);
-                    e.open(W.@"if", W.void_t);
-                    e.statInc(Jx.region_stop);
-                    e.exit(b.pc, code_done_stop);
-                    e.brExit();
-                    e.close();
-                    e.get(l_jl);
-                    e.k64(b.ninsn);
-                    e.op(W.i64_sub);
-                    e.set(l_jl);
-                    e.statInc(Jx.region_hops);
-                    e.site = 1;
-                    if (@hasDecl(I, "syncHead")) I.syncHead(e) else I.sync(e);
-                    e.op(W.br);
-                    e.uleb(e.nest - rg.self);
-                    return;
-                }
+                if (t == rg.cur) return e.repeatMember(rg, null);
                 if ((rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
                 if (e.v2 and rg.cl[t] != rg.cl[rg.cur]) return e.transferV2(rg, t);
                 const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
@@ -1645,6 +1623,63 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.br);
                     e.uleb(e.nest - rg.top);
                 }
+            }
+
+            fn setMember(e: *Emit, rg: *const Region, m: usize) void {
+                e.get(l_cpu);
+                e.k64(blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block));
+                e.op(W.i64_add);
+                e.set(l_cur);
+            }
+
+            fn pollMember(e: *Emit, rg: *const Region, t: usize, from: ?usize) void {
+                const b = rg.block(t);
+                I.poll(e);
+                e.get(l_jl);
+                e.k64(b.ninsn);
+                e.op(W.i64_lt_u);
+                e.op(W.i32_or);
+                e.open(W.@"if", W.void_t);
+                if (from) |m| e.setMember(rg, m);
+                e.statInc(Jx.region_stop);
+                e.exit(b.pc, code_done_stop);
+                e.brExit();
+                e.close();
+            }
+
+            fn chargeMember(e: *Emit, n: usize) void {
+                e.get(l_jl);
+                e.k64(n);
+                e.op(W.i64_sub);
+                e.set(l_jl);
+                e.statInc(Jx.region_hops);
+            }
+
+            /// A page-split loop may have executed a prefix of `from` without
+            /// changing l_cur. Name that member only if the back edge stops.
+            pub fn repeatMember(e: *Emit, rg: *Region, from: ?usize) void {
+                if (from != null) e.statInc(Jx.region_cross);
+                e.pollMember(rg, rg.cur, from);
+                e.chargeMember(rg.block(rg.cur).ninsn);
+                e.site = 1;
+                if (@hasDecl(I, "syncHead")) I.syncHead(e) else I.sync(e);
+                e.op(W.br);
+                e.uleb(e.nest - rg.self);
+            }
+
+            /// Fall back to the normal edge until t passed checkedEntry in
+            /// this invocation. Require the full budget, but charge only the
+            /// prefix through the taken branch, as regionSide would refund.
+            pub fn enterPrefix(e: *Emit, rg: *Region, t: usize, n: usize) void {
+                std.debug.assert(!e.v2);
+                e.get(l_g);
+                e.k64(@as(u64, 1) << @intCast(t));
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                e.ops(&.{ W.br_if, 0 });
+                e.statInc(Jx.region_cross);
+                e.pollMember(rg, t, null);
+                e.chargeMember(n);
             }
 
             /// Code ran that may have changed blocks or exec-TLB entries (an
@@ -2944,10 +2979,7 @@ pub fn Jit(comptime I: type) type {
             rg.cur = m;
             // A member may be entered first: its own state starts afresh.
             I.beginMember(e, all[0..u]);
-            e.get(l_cpu);
-            e.k64(blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block));
-            e.op(W.i64_add);
-            e.set(l_cur);
+            e.setMember(rg, m);
             // A self-loop (a guest: its home is a module of its own) branches
             // back to its start through `backEdge`, as in that module.
             const self_loop = u == all.len and I.selfLoop(all[all.len - 1], b);
@@ -2979,17 +3011,7 @@ pub fn Jit(comptime I: type) type {
             const b = rg.block(m);
             const at = blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block);
             const bit = @as(u64, 1) << @intCast(if (e.v2) rg.pos[m] else m);
-            // At every entry: nothing stops it, the budget covers it.
-            I.poll(e);
-            e.get(l_jl);
-            e.k64(b.ninsn);
-            e.op(W.i64_lt_u);
-            e.op(W.i32_or);
-            e.open(W.@"if", W.void_t);
-            e.statInc(Jx.region_stop);
-            e.exit(b.pc, code_done_stop);
-            e.brExit();
-            e.close();
+            e.pollMember(rg, m, null);
             // At the first entry into m in this run of the function (l_g, the
             // members checked so far; compiled code changes no block and no
             // exec-TLB entry, and `forgetChecks` clears it after an
@@ -3036,11 +3058,7 @@ pub fn Jit(comptime I: type) type {
             e.op(W.i64_or);
             e.set(l_g);
             e.close();
-            e.get(l_jl);
-            e.k64(b.ninsn);
-            e.op(W.i64_sub);
-            e.set(l_jl);
-            e.statInc(Jx.region_hops);
+            e.chargeMember(b.ninsn);
         }
 
         /// Epilogue part: name the member the code leaves from.

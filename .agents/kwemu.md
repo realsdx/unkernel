@@ -299,6 +299,11 @@ a region left from.
   looks m up. The checks exist once per member, and a branch site is 6
   bytes (an indirect target 18); inline checks per site would be 40% of
   module bytes in apk (riscv64 guest).
+  In a v1 loop split at a code-page boundary, A64 can copy a short
+  non-faulting ALU prefix through a taken back edge into the first
+  member's loop. This requires the second member's checked bit in `l_g`
+  and polls and tests the full budget at both boundaries, charging only
+  the prefix on the second page. Other paths use the ordinary entries.
 - **Register file.** The prologue loads the union of the registers any
   member uses (the ISA's `blockUse`), the single epilogue writes back the
   union of those written. ISA state kept as emit-time knowledge (A64:
