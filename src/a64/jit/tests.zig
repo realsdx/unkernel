@@ -457,6 +457,50 @@ test "a64 jit: a fault before a loop's flag producer sees the last completed pas
     }
 }
 
+test "a64 jit: indexed streams recheck the next page separately for reads and writes" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 1);
+    const gap = m.frame();
+    m.map(0x21000, m.frame(), 2); // read-only
+    m.at(0x21000)[0] = 42;
+    m.code(0x10000, &.{
+        0xf862_7820, // ldr x0, [x1, x2, lsl #3]
+        0x9100_0400, // add x0, x0, #1
+        0xf822_7820, // str x0, [x1, x2, lsl #3]
+        0x9100_0442, // add x2, x2, #1
+        0xf100_205f, // cmp x2, #8
+        b(0x10014, 0x10000),
+    });
+    try m.cpu.probe(0x20000, .read);
+    try m.cpu.probe(0x20000, .write);
+    try m.cpu.probe(0x21000, .read);
+    m.regs.x[1] = 0x20ff0;
+    try t.expectEqual(@as(u32, mach.EV_FAULT), m.run(100));
+    try t.expectEqual(@as(u64, 0x10008), m.regs.pc);
+    try t.expectEqual(@as(u64, 14), m.cpu.icount);
+    try t.expectEqual(@as(u64, 43), m.regs.x[0]);
+    try t.expectEqual(@as(u8, 1), m.at(0x20ff8)[0]);
+    try t.expectEqual(@as(u8, 0), m.bytes(gap)[0]);
+    try t.expectEqual(@as(u8, 42), m.at(0x21000)[0]);
+}
+
+test "a64 jit: a post-index stream never reuses a split load's scratch buffer" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 2);
+    m.code(0x10000, &.{ 0xfc40_8420, b(0x10004, 0x10000) }); // ldr d0, [x1], #8; b back
+    m.at(0x21004)[0] = 42;
+    try m.cpu.probe(0x20000, .read);
+    try m.cpu.probe(0x21000, .read);
+    m.regs.x[1] = 0x20ff4;
+    m.regs.v[0] = std.math.maxInt(u128);
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(6));
+    try t.expectEqual(@as(u64, 0x2100c), m.regs.x[1]);
+    try t.expectEqual(@as(u128, 42), m.regs.v[0]);
+    if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&m).handbacks);
+}
+
 test "a64 jit: a compiled self-loop polls *irq_pending at its back edge" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator);

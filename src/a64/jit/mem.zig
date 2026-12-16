@@ -56,7 +56,7 @@ const max_span_xseg: i64 = 256;
 const max_span_hoist: i64 = 128;
 const max_sym_off: i64 = 0x1000_0000; // 256 MiB: keeps i64 off arithmetic overflow-free
 
-const PlanMode = enum(u3) { normal, head, use, hoist_use, rg_hoist_head, rg_hoist_use };
+const PlanMode = enum(u3) { normal, head, use, hoist_use, rg_hoist_head, rg_hoist_use, stream, stream_reg };
 
 const Plan = packed struct(u32) {
     mode: PlanMode = .normal,
@@ -65,7 +65,7 @@ const Plan = packed struct(u32) {
     is_const: bool = false,
     _pad: u4 = 0,
     cluster: u4 = 0,
-    delta: u16 = 0,
+    delta: u16 = 0, // offset, .stream byte stride, or .stream_reg X slot
 };
 
 const RgHoist = struct {
@@ -276,7 +276,19 @@ fn indexedRead(e: *Emit, at: At, reg: u8, size: u64) void {
 fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: bool, pre: u8) ResolvedAddr {
     const p: Plan = if (at.k < max_plan_ops) e.x.mem.plan[at.k] else .{};
     switch (p.mode) {
-        .normal => {
+        .normal, .stream, .stream_reg => {
+            const cursor = cm.l_hoist + @as(u32, p.slot);
+            if (p.mode != .normal) {
+                // Advance in host memory. The limit starts at zero, so the
+                // first iteration always takes the normal address/TLB path.
+                e.get(cursor);
+                if (p.mode == .stream_reg) cm.get(e, @intCast(p.delta)) else e.k64(p.delta);
+                e.op(W.i64_add);
+                e.tee(cursor);
+                e.get(cursor + 1);
+                e.op(W.i64_ge_u);
+                e.open(W.@"if", W.void_t);
+            }
             if (is_reg) {
                 if (o.h == .ldr_v) vaReg(e, o.b, o.c, o.f, o.g, o.imm) else vaReg(e, o.b, o.c, o.e, o.f, o.imm);
             } else if (p.is_const) {
@@ -287,7 +299,7 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             } else {
                 vaImm(e, o.b, o.imm);
             }
-            if (isVLoad(o.h)) {
+            if (isVLoad(o.h) and !p.is_write) {
                 if (p.is_const) {
                     e.tlbCheck(at.k, at.pc, tlb_off, size);
                 } else {
@@ -296,7 +308,33 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             } else if (is_reg and tlb_off == jc.tlb_r_off and !p.is_write) {
                 indexedRead(e, at, o.b, size);
             } else {
-                e.tlbCheck(at.k, at.pc, tlb_off, size);
+                e.tlbCheck(at.k, at.pc, if (p.is_write) jc.tlb_w_off else tlb_off, size);
+            }
+            if (p.mode != .normal) {
+                // First starting address that would leave the translated
+                // guest page. A split load's scratch is already at or past
+                // this limit, so it will never be reused.
+                if (e.mem32) e.op(W.i64_ext_u);
+                e.tee(cursor);
+                e.k64(4097 - size);
+                e.op(W.i64_add);
+                e.get(cm.l_va);
+                e.k64(4095);
+                e.op(W.i64_and);
+                e.op(W.i64_sub);
+                if (p.mode == .stream_reg) {
+                    // A negative or large stride could wrap the host cursor
+                    // below the limit. Force a new check on every pass.
+                    e.k64(0);
+                    cm.get(e, @intCast(p.delta));
+                    e.k64(4096);
+                    e.op(W.i64_lt_u);
+                    e.op(W.select);
+                }
+                e.set(cursor + 1);
+                e.close();
+                hostOf(e, cursor);
+                return .{ .off = 0, .base = cursor };
             }
             return .{ .off = 0, .base = l_host };
         },
@@ -1085,7 +1123,7 @@ pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
         stepSym(syms, op, &next_id);
         if (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x) seg +|= 1;
     }
-    if (n_cand == 0) return;
+    if (n_cand == 0) return planStreams(e, o, syms, base_slot, written);
 
     // Emit preheader tlbChecks into l_hoist[base_slot .. n_hoist_slots)
     var slot = base_slot;
@@ -1132,6 +1170,96 @@ pub fn loopPreheader(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                 .delta = delta,
             };
         }
+    }
+    planStreams(e, o, syms, slot, written);
+}
+
+/// A register still at its entry value at the access, and equal to that
+/// value plus a known constant at the back edge (including writeback).
+fn increment(syms: *const [32]SymVal, reg: u8, written: u32) ?i64 {
+    if (reg >= 32 or written & cm.xbit(reg) != 0) return null;
+    const v = syms[reg];
+    return if (v.kind == .reg_off and v.root == reg) v.off else null;
+}
+
+/// The index is advanced exactly once by an invariant X register.
+fn registerStep(tail: []const Op, index: u8, loop_writes: u32) ?u8 {
+    var step: ?u8 = null;
+    for (tail) |op| {
+        if (jit.usage(op).write & cm.xbit(index) == 0) continue;
+        if (step != null or op.h != .add_rr or op.g != 0) return null;
+        const r = if (op.b == index) op.c else if (op.c == index) op.b else return null;
+        if (r >= 32 or loop_writes & cm.xbit(r) != 0) return null;
+        step = r;
+    }
+    return step;
+}
+
+/// Share a write-checked cursor for a read/modify/write. A write hit
+/// implies read permission; a miss (including split V loads) hands back
+/// before the read. A matching store may post-increment the pointer.
+fn pairStore(e: *Emit, o: []const Op, k: usize, src: MemDesc, slot: u3) bool {
+    const load = o[k];
+    const addr = cm.xbit(load.b) | (if (src.is_reg) cm.xbit(load.c) else 0);
+    if (addr & usage(load).write != 0) return false;
+    for (o[k + 1 ..], k + 1..) |op, i| {
+        if (jit.family(op.h) == .branch) return false;
+        if (jit.family(op.h) == .mem and op.b == load.b and e.x.mem.plan[i].mode == .normal) {
+            const dst = memDesc(op).?;
+            if (dst.is_write and dst.is_reg == src.is_reg and dst.size == src.size and dst.off == src.off) {
+                if (src.is_reg) {
+                    const shift = if (load.h == .ldr_v) load.f else load.e;
+                    const extend = if (load.h == .ldr_v) load.g else load.f;
+                    if (op.c != load.c or op.e != shift or op.f != extend or op.imm != load.imm) return false;
+                }
+                e.x.mem.plan[i] = .{ .mode = .hoist_use, .slot = slot };
+                return true;
+            }
+        }
+        if (addr & jit.usage(op).write != 0) return false;
+    }
+    return false;
+}
+
+/// In a standalone self-loop every site on the continuing path runs once
+/// per pass. Use spare hoist locals in pairs for small forward strides.
+/// Region guests can be re-entered with unrelated register values.
+fn planStreams(e: *Emit, o: []const Op, syms: *const [32]SymVal, first: usize, loop_writes: u32) void {
+    if (e.rg != null or o.len > max_plan_ops or first + 2 > n_hoist_slots) return;
+    // Don't infer a stride through generic memory operations (including
+    // writeback loads into XZR), whose operands aren't in the Op fields.
+    for (o) |op| if (op.h == .generic and gen_ops.decode(op.aux()) == null) return;
+    var slot = first;
+    var written: u32 = 0;
+    for (o, 0..) |op, k| {
+        if (slot + 2 > n_hoist_slots) break;
+        const before = written;
+        written |= jit.usage(op).write;
+        const p = &e.x.mem.plan[k];
+        if (p.mode != .normal or p.is_const or jit.family(op.h) != .mem) continue;
+        const mi = memDesc(op).?;
+        var step = increment(syms, mi.base, before) orelse continue;
+        var step_reg: ?u8 = null;
+        if (mi.is_reg) {
+            // X index, optionally scaled. SXTW/UXTW can wrap at 32 bits.
+            const shift = if (op.h == .ldr_v) op.f else op.e;
+            const extend = if (op.h == .ldr_v) op.g else op.f;
+            if (shift > 4 or extend != 0 or op.imm != std.math.maxInt(u64)) continue;
+            if (increment(syms, op.c, before)) |d| {
+                step += d << @intCast(shift);
+            } else {
+                if (step != 0 or shift != 0 or before & cm.xbit(op.c) != 0) continue;
+                step_reg = registerStep(o[k..], op.c, loop_writes) orelse continue;
+            }
+        }
+        if (step_reg) |r| {
+            p.* = .{ .mode = .stream_reg, .slot = @intCast(slot), .delta = r };
+        } else {
+            if (step <= 0 or step > (if (op.h == .ldr_v) @as(i64, 1024) else 64)) continue;
+            p.* = .{ .mode = .stream, .slot = @intCast(slot), .delta = @intCast(step) };
+        }
+        if (!mi.is_write) p.is_write = pairStore(e, o, k, mi, p.slot);
+        slot += 2;
     }
 }
 

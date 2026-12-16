@@ -79,7 +79,7 @@ but SVC, UDF and unallocated space) are handed back without a call.
 i64 locals: 0..3 the parameters (x, cpu, irqp, jl), 4..7 the core's (next
 pc, result code, data address, TLB entry), 8..11 region state, 12 NZCV,
 13..20 `l_t` (scratch of one op, any family), 21..24 `l_alu`, 25..28
-`l_hoist` (hoisted addresses), 29..30 `l_br`
+`l_hoist` (hoisted addresses or cursors and limits), 29..30 `l_br`
 (invariant table pages in dense BR regions), 31..36
 `l_mem` (`l_host` and 5 cached host bases; each family's own), 37..68
 X0..X30 and SP (slot
@@ -276,7 +276,9 @@ memory changes nothing: the tier's fast path uses plain accesses too.
   the TLB (filling it), copies the bytes to `priv.split` (64 bytes per
   CPU) and returns its address; the access then loads from there and the
   code runs on. An in-page miss or a fault returns 0, and the op is handed
-  back as before. Unaligned vector loops (ggml's Q8_0 rows, 34-byte
+  back as before. A V load paired with a store instead uses the write
+  TLB and hands back on a split, never storing through `priv.split`.
+  Unaligned vector loops (ggml's Q8_0 rows, 34-byte
   blocks) cross a page every few dozen iterations, and each hand-back
   cost them about 1.3 us. Integer loads and stores stay as they were;
   filling the TLB and running on after any miss made perl and python
@@ -308,6 +310,10 @@ in `l_g` per slot). A cluster or hoisted span that crosses a page end
 misses on every pass, also when each access alone would not. Dense BR
 regions can instead cache read translations for indexed tables, falling
 back to `tlbCheck` outside the probed page.
+
+In standalone loops `planStreams` can use spare `l_hoist` pairs for a
+host cursor and the first unsafe start. Small forward strides (constant
+or invariant register) need a TLB check on entry and at page boundaries.
 
 ## Generic ops in compiled code (emit.zig, `generic`)
 
